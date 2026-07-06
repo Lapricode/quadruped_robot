@@ -766,11 +766,11 @@ class quadruped_robot_api():
             opt_lb = x_dim * [None]  # initialize the lower bounds of the optimization variables
             opt_ub = x_dim * [None]  # initialize the upper bounds of the optimization variables
             for k in range(self.N):  # the bounds of the state optimization variables for the initial state
-                opt_lb[k] = float(x0[k])
-                opt_ub[k] = float(x0[k])
+                opt_lb[k] = float(x0[k].item())
+                opt_ub[k] = float(x0[k].item())
             for k in list(range(self.body_state_dim - 3)) + list(range(self.body_state_dim, self.N)):  # the bounds of the state optimization variables for the target state (not considering the body angular velocity)
-                opt_lb[(self.K - 1) * self.N + k] = float(x_target[k])
-                opt_ub[(self.K - 1) * self.N + k] = float(x_target[k])
+                opt_lb[(self.K - 1) * self.N + k] = float(x_target[k].item())
+                opt_ub[(self.K - 1) * self.N + k] = float(x_target[k].item())
             for foot in range(self.feet_number):  # the bounds of the state optimization variables for the z component of the feet positions
                 for k in range(self.K):  # the z component of the current foot position at the current knot point must be non-negative (the foot can not penetrate the ground)
                     opt_lb[k * self.N + self.body_state_dim + 3 * foot + 2] = 0.
