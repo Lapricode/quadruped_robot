@@ -154,7 +154,7 @@ Finite-difference checks were used because `cyipopt` is not installed in the cur
   - `main.py`: $\approx 5.8\times10^{-10}$;
   - `testing.py` Euler/RK4: $\approx 3.7\times10^{-10}$;
   - `testing.py` with optional leg-length constraints: $\approx 2.5\times10^{-9}$.
-- UI transform inverse error: $\approx 1.1\times10^{-16}$.
+- UI transform inverse error: $0$ (exact $4\times4$ analytic inverse).
 
 Callback benchmark with $K=21$, $795$ constraints, $765$ variables, and $16440$ nonzeros (dummy dynamics for an exact old/new comparison):
 
