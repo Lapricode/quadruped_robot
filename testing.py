@@ -63,6 +63,7 @@ class quadruped_robot_api():
         self.g = self.default_g  # the gravitational acceleration in m/s^2
         self.gravity_bounds = [0.1, 100]  # the bounds of the gravitational acceleration in m/s^2
         self.I = np.copy(self.default_I)  # the inertia tensor of the quadruped robot in kg*m^2
+        self.inv_I = np.linalg.inv(self.I)
         self.I_components_bounds = [-np.inf, np.inf]  # the bounds of the inertia tensor components of the quadruped robot in kg*m^2
         self.feet_pos = np.copy(self.default_feet_pos)  # the relative positions of left fore foot, left hind foot, right fore foot and right hind foot in m
         self.feet_pos_bounds = [-self.axis_range_values[-1], self.axis_range_values[-1]]  # the bounds of the position of the left fore foot of the quadruped robot in m
@@ -312,7 +313,8 @@ class quadruped_robot_api():
         reset_transfer_matrix = np.array([[1, 0, 0, -self.center_of_mass[0]], [0, 1, 0, -self.center_of_mass[1]], [0, 0, 1, -self.center_of_mass[2]], [0, 0, 0, 1]])  # the reset transfer matrix
         transfer_quadruped_matrix = np.array([[1, 0, 0, self.x_transfer_quadruped_com], [0, 1, 0, self.y_transfer_quadruped_com], [0, 0, 1, self.z_transfer_quadruped_com], [0, 0, 0, 1]])  # the transfer matrix of the quadruped robot
         rotate_quadruped_matrix = np.concatenate((self.rotate_quadruped_matrix, np.array([[0, 0, 0]]).T), axis = 1); rotate_quadruped_matrix = np.concatenate((rotate_quadruped_matrix, np.array([[0, 0, 0, 1]])), axis = 0)
-        self.transformed_quadruped_robot_points = (transfer_quadruped_matrix @ np.linalg.inv(reset_transfer_matrix) @ rotate_quadruped_matrix @ reset_transfer_matrix @ self.quadruped_robot_points.T).T  # the transformed points of the quadruped robot
+        reset_transfer_inv = np.array([[1., 0., 0., 0., 0., 0., 0., 0., 0.], [0., 1., 0., 0., 0., 0., 0., 0., 0.], [0., 0., 1., 0., 0., 0., 0., 0., 0.], [0., 0., 0., 0., 0., 0., 1., 0., 0.], [0., 0., 0., 0., 0., 0., 0., 1., 0.], [0., 0., 0., 0., 0., 0., 0., 0., 1.], [0., 0., 0., 1., 0., 0., -self.center_of_mass[0], -self.center_of_mass[1], -self.center_of_mass[2]], [0., 0., 0., 0., 1., 0., -self.center_of_mass[3], -self.center_of_mass[4], -self.center_of_mass[5]], [0., 0., 0., 0., 0., 1., -self.center_of_mass[6], -self.center_of_mass[7], -self.center_of_mass[8]]])
+        self.transformed_quadruped_robot_points = (transfer_quadruped_matrix @ reset_transfer_inv @ rotate_quadruped_matrix @ reset_transfer_matrix @ self.quadruped_robot_points.T).T  # the transformed points of the quadruped robot
         if self.simulation_is_running and self.trajectory_steps_counter < self.K:  # if the simulation is running and the trajectory steps counter is less than the number of trajectory steps, adjust the feet positions of the quadruped robot during the simulation time
             for foot in range(self.feet_number):
                 for j in range(3): self.transformed_quadruped_robot_points[foot][j] = self.quadruped_traj_feet_positions[self.trajectory_steps_counter][3 * foot + j]  # adjust the feet positions of the quadruped robot during the simulation time
@@ -691,7 +693,7 @@ format(self.mass, self.g, self.center_of_mass, self.body_length_x, self.body_len
         q = x_quad[self.body_com_dim : self.body_com_dim + 4].reshape((4, 1))  # quaternion-based representation of the body orientation
         omega = x_quad[self.body_com_dim + 4 : self.body_state_dim].reshape((3, 1))  # body angular velocity
         pi = x_quad[self.body_state_dim : self.N].reshape((self.feet_state_dim, 1))  # feet positions
-        fi = u  # initialize the forces applied to the feet
+        fi = u.copy()  # initialize the forces applied to the feet
         for foot in range(self.feet_number):  # calculate the forces applied to the feet based on the contacts
             if not contacts[foot]: fi[3 * foot : 3 * (foot + 1)] = np.zeros((3, 1))  # if the foot is in contact with the ground, the force applied to the foot is non-zero, otherwise it is zero
         F_total = sum(fi[3 * foot : 3 * (foot + 1)].reshape((3, 1)) for foot in range(self.feet_number)) + np.array([[0., 0., -self.mass * self.g]]).reshape((3, 1))  # calculate the total force applied to the quadruped robot
@@ -699,7 +701,7 @@ format(self.mass, self.g, self.center_of_mass, self.body_length_x, self.body_len
         pcom_ddot = F_total / self.mass  # calculate the center of mass acceleration (body acceleration)
         q_dot = 1/2 * L_matrix(q) @ np.concatenate([np.zeros((1, 1)), omega], axis = 0)  # calculate the quaternion-based representation of the body orientation derivative
         Rw = q_to_R(q)  # rotation matrix of the body orientation (equivalent to the quaternion-based representation of the body orientation)
-        omega_dot = np.linalg.inv(self.I) @ (Rw.T @ T_total - hat(omega) @ (self.I @ omega))  # calculate the body angular acceleration
+        omega_dot = self.inv_I @ (Rw.T @ T_total - hat(omega) @ (self.I @ omega))  # calculate the body angular acceleration
         return np.concatenate((pcom_dot, pcom_ddot, q_dot, omega_dot), axis = 0).reshape((self.body_state_dim, 1))  # return the body state derivative
     def quadruped_dynamics_dxquad(self, x_quad, u, contacts):  # the partial derivative of the quadruped robot dynamics with respect to the state x_quad
         x_quad = x_quad.reshape((self.N, -1)); u = u.reshape((self.M, -1))  # reshape the state and the control input vectors
@@ -707,13 +709,13 @@ format(self.mass, self.g, self.center_of_mass, self.body_length_x, self.body_len
         q = x_quad[self.body_com_dim : self.body_com_dim + 4].reshape((4, 1))  # quaternion-based representation of the body orientation
         omega = x_quad[self.body_com_dim + 4 : self.body_state_dim].reshape((3, 1))  # body angular velocity
         pi = x_quad[self.body_state_dim : self.N].reshape((self.feet_state_dim, 1))  # feet positions
-        fi = u  # initialize the forces applied to the feet
+        fi = u.copy()  # initialize the forces applied to the feet
         for foot in range(self.feet_number):  # calculate the forces applied to the feet based on the contacts
             if not contacts[foot]: fi[3 * foot : 3 * (foot + 1)] = np.zeros((3, 1))  # if the foot is in contact with the ground, the force applied to the foot is non-zero, otherwise it is zero
         T_total = sum(hat(pi[3 * foot : 3 * (foot + 1)].reshape((3, 1)) - pcom) @ fi[3 * foot : 3 * (foot + 1)].reshape((3, 1)) for foot in range(self.feet_number))  # calculate the total torque applied to the quadruped robot
         Rw = q_to_R(q)  # rotation matrix of the body orientation (equivalent to the quaternion-based representation of the body orientation)
         H = np.concatenate([np.zeros((1, 3)), np.eye(3)], axis = 0)  # the H matrix used in the quaternions operations
-        inv_I = np.linalg.inv(self.I)  # the inverse of the inertia tensor
+        inv_I = self.inv_I  # the inverse of the inertia tensor
         body_dyn_dxquad = np.zeros((self.body_state_dim, self.N))  # initialize the partial derivative of the quadruped robot body dynamics with respect to the state x_quad
         body_dyn_dxquad[: self.body_position_dim, self.body_position_dim : self.body_com_dim] = np.eye(self.body_position_dim)  # the partial derivative of the body velocity with respect to the body position
         body_dyn_dxquad[self.body_com_dim : self.body_com_dim + 4, self.body_com_dim: self.body_com_dim + 4] = 1/2 * np.block([[0, -omega.T], [omega, -hat(omega)]])  # the partial derivative of the quaternion derivative with respect to the quaternion
@@ -728,18 +730,19 @@ format(self.mass, self.g, self.center_of_mass, self.body_length_x, self.body_len
         pcom = x_quad[: self.body_position_dim].reshape((3, 1))  # center of mass position (body position)
         q = x_quad[self.body_com_dim : self.body_com_dim + 4].reshape((4, 1))  # quaternion-based representation of the body orientation
         pi = x_quad[self.body_state_dim : self.N].reshape((self.feet_state_dim, 1))  # feet positions
-        fi = u  # initialize the forces applied to the feet
+        fi = u.copy()  # initialize the forces applied to the feet
         for foot in range(self.feet_number):  # calculate the forces applied to the feet based on the contacts
             if not contacts[foot]: fi[3 * foot : 3 * (foot + 1)] = np.zeros((3, 1))  # if the foot is in contact with the ground, the force applied to the foot is non-zero, otherwise it is zero
         Rw = q_to_R(q)  # rotation matrix of the body orientation (equivalent to the quaternion-based representation of the body orientation)
-        inv_I = np.linalg.inv(self.I)  # the inverse of the inertia tensor
+        inv_I = self.inv_I  # the inverse of the inertia tensor
         body_dyn_du = np.zeros((self.body_state_dim, self.M))  # initialize the partial derivative of the quadruped robot body dynamics with respect to the control input u
         for foot in range(self.feet_number): body_dyn_du[self.body_position_dim : self.body_com_dim, 3 * foot : 3 * (foot + 1)] = np.eye(3) / self.mass * contacts[foot]  # the partial derivative of the body acceleration with respect to the force applied to each foot
-        for foot in range(self.feet_number): body_dyn_du[self.body_com_dim + 4 : self.body_state_dim, 3 * foot : 3 * (foot + 1)] = inv_I @ Rw.T @ hat(pi[3 * foot : 3 * (foot + 1)].reshape((3, 1)) - pcom)  # the partial derivative of the body angular acceleration with respect to the force applied to each foot
+        for foot in range(self.feet_number): body_dyn_du[self.body_com_dim + 4 : self.body_state_dim, 3 * foot : 3 * (foot + 1)] = inv_I @ Rw.T @ hat(pi[3 * foot : 3 * (foot + 1)].reshape((3, 1)) - pcom) * contacts[foot]  # the partial derivative of the body angular acceleration with respect to the force applied to each foot
         return body_dyn_du  # return the partial derivative of the body dynamics with respect to the control input u
 
     def run_optimization_simulation(self, event = None):  # run the simulation and calculate the optimal trajectory for the quadruped robot
         if ms.askyesno("Run optimization/simulation", "Are you sure you want to run the optimization procedure?"):
+            self.inv_I = np.linalg.inv(self.I)
             # calculate the initial x0 and the target x_target states
             initial_R_body = ZYX_to_R(self.initial_body_orientation[0], self.initial_body_orientation[1], self.initial_body_orientation[2])  # the initial rotation matrix of the quadruped robot's body
             initial_q_body = R_to_q(initial_R_body)  # the initial quaternion-based representation of the quadruped robot's body orientation
@@ -774,7 +777,7 @@ format(self.mass, self.g, self.center_of_mass, self.body_length_x, self.body_len
             fix_feet_dim = 0  # initialize the number of the feet equality constraints to fix the feet positions when the feet are in contact with the ground
             feet_forces_dim = 0  # initialize the number of the feet inequality constraints to define the friction cones for the feet forces
             for foot in range(self.feet_number):
-                feet_forces_dim += 4 * len(contact_indexes[foot])  # for every foot and every knot point k in contact phase, there are two friction forces (fx and fy), each of them carrying two inequality constraints
+                feet_forces_dim += 4 * len([index for index in contact_indexes[foot] if index < self.K - 1])  # for every foot and every knot point k in contact phase, there are two friction forces (fx and fy), each of them carrying two inequality constraints
                 for k in range(len(contact_indexes[foot])):
                     contact_index = contact_indexes[foot][k]
                     if contact_index < self.K - 1 and self.feet_phases[foot][contact_index + 1] == True:  # if the contact phase is not the last phase and the next phase is also a contact phase
@@ -801,11 +804,11 @@ format(self.mass, self.g, self.center_of_mass, self.body_length_x, self.body_len
             opt_lb = x_dim * [None]  # initialize the lower bounds of the optimization variables
             opt_ub = x_dim * [None]  # initialize the upper bounds of the optimization variables
             for k in range(self.N):  # the bounds of the state optimization variables for the initial state
-                opt_lb[k] = float(x0[k])
-                opt_ub[k] = float(x0[k])
+                opt_lb[k] = x0[k].item()
+                opt_ub[k] = x0[k].item()
             for k in list(range(self.body_state_dim - 3)) + list(range(self.body_state_dim, self.N)):  # the bounds of the state optimization variables for the target state (not considering the body angular velocity)
-                opt_lb[(self.K - 1) * self.N + k] = float(x_target[k])
-                opt_ub[(self.K - 1) * self.N + k] = float(x_target[k])
+                opt_lb[(self.K - 1) * self.N + k] = x_target[k].item()
+                opt_ub[(self.K - 1) * self.N + k] = x_target[k].item()
             for foot in range(self.feet_number):  # the bounds of the state optimization variables for the z component of the feet positions
                 for k in range(self.K):  # the z component of the current foot position at the current knot point must be non-negative (the foot can not penetrate the ground)
                     opt_lb[k * self.N + self.body_state_dim + 3 * foot + 2] = 0.
@@ -821,7 +824,7 @@ format(self.mass, self.g, self.center_of_mass, self.body_length_x, self.body_len
             for foot in range(self.feet_number):  # the bounds of the control input optimization variables for the contact feet forces
                 for k in range(len(contact_indexes[foot])):
                     contact_index = contact_indexes[foot][k]
-                    opt_lb[self.K * self.N + contact_index * self.M + 3 * foot + 2] = 0.  # z component of the force applied to the current foot at the current knot point must be non-negative (the ground pushes the foot upwards)
+                    if contact_index < self.K - 1: opt_lb[self.K * self.N + contact_index * self.M + 3 * foot + 2] = 0.  # z component of the force applied to the current foot at the current knot point must be non-negative (the ground pushes the foot upwards)
             for foot in range(self.feet_number):  # the bounds of the control input optimization variables for the swing feet forces
                 for k in range(len(swing_indexes[foot])):
                     swing_index = swing_indexes[foot][k]
@@ -928,202 +931,163 @@ class trajectory_optimization():
         self.feet_state_dim = 3 * self.feet_number  # the number of the feet state variables
         self.N = self.body_state_dim + self.feet_state_dim  # the total number of the state variables
         self.M = 3 * self.feet_number  # the total number of the control input variables
-        
-        # find the indexes of the contact and the swing feet phases, and the number of the feet equality and inequality constraints
-        self.contact_indexes = [[index for index, phase in enumerate(self.feet_phases[foot]) if phase == True] for foot in range(self.feet_number)]  # the indexes of the contact feet phases
-        self.swing_indexes = [[index for index, phase in enumerate(self.feet_phases[foot]) if phase == False] for foot in range(self.feet_number)]  # the indexes of the swing feet phases
-        self.fix_feet_dim = 0  # initialize the number of the feet equality constraints to fix the feet positions when the feet are in contact with the ground
-        self.feet_forces_dim = 0  # initialize the number of the feet inequality constraints to define the friction cones for the feet forces
-        for foot in range(self.feet_number):
-            self.feet_forces_dim += 4 * len(self.contact_indexes[foot])  # for every foot and every knot point k in contact phase, there are two friction forces (fx and fy), each of them carrying two inequality constraints
-            for k in range(len(self.contact_indexes[foot])):
-                contact_index = self.contact_indexes[foot][k]
-                if contact_index < self.K - 1 and self.feet_phases[foot][contact_index + 1]:  # if the contact phase is not the last phase and the next phase is also a contact phase
-                    self.fix_feet_dim += 2  # I care only about the x and y coordinates of the feet positions
-
-        # define the dimensions of the optimization variables and the equality and inequality constraints
-        self.x_dim = self.K * self.N + (self.K - 1) * self.M  # the size of the optimization variables
-        self.eq_dim = (self.K - 1) * self.body_state_dim + self.fix_feet_dim + self.K + self.K * self.feet_number  # the number of the equality constraints
-        self.ineq_dim = self.feet_forces_dim + self.K * (3 * self.feet_number)  # the number of the inequality constraints
-        
-        # variables for the contacts and the friction cones
+        self.eye_body_state = np.eye(self.body_state_dim)
+        self.eye_body_state_N = np.eye(self.body_state_dim, self.N)
+        self.control_offset = self.K * self.N
+        self.fix_feet_pairs = [(foot, contact_index) for foot in range(self.feet_number) for contact_index in (index for index, phase in enumerate(self.feet_phases[foot]) if phase) if contact_index < self.K - 1 and self.feet_phases[foot][contact_index + 1]]
+        self.friction_contacts = [(foot, contact_index) for foot in range(self.feet_number) for contact_index in (index for index, phase in enumerate(self.feet_phases[foot]) if phase) if contact_index < self.K - 1]
+        self.fix_feet_dim = 2 * len(self.fix_feet_pairs)
+        self.feet_forces_dim = 4 * len(self.friction_contacts)
+        self.x_dim = self.K * self.N + (self.K - 1) * self.M
+        self.eq_dim = (self.K - 1) * self.body_state_dim + self.fix_feet_dim + self.K + self.K * self.feet_number
+        self.ineq_dim = self.feet_forces_dim + self.K * self.feet_state_dim
         self.mu = 1.0  # the friction coefficient
-        self.tx = np.array([1., 0., 0.]).reshape((3, 1))  # the tangent vector of the contact plane of the friction cone along the x-axis
-        self.ty = np.array([0., 1., 0.]).reshape((3, 1))  # the tangent vector of the contact plane of the friction cone along the y-axis
-        self.nz = np.array([0., 0., 1.]).reshape((3, 1))  # the normal vector of the contact plane
-        
+        self.friction_jac = np.array([[1., 0., -self.mu], [-1., 0., -self.mu], [0., 1., -self.mu], [0., -1., -self.mu]])
+        self.fix_offset = (self.K - 1) * self.body_state_dim
+        self.quat_offset = self.fix_offset + self.fix_feet_dim
+        self.legs_length_offset = self.quat_offset + self.K
+        self.friction_offset = self.eq_dim
+        self.legs_bounds_offset = self.friction_offset + self.feet_forces_dim
+        self.fix_current_indices = np.array([contact_index * self.N + self.body_state_dim + 3 * foot + coordinate for foot, contact_index in self.fix_feet_pairs for coordinate in range(2)], dtype = int).reshape((-1, 2))
+        self.fix_next_indices = np.array([(contact_index + 1) * self.N + self.body_state_dim + 3 * foot + coordinate for foot, contact_index in self.fix_feet_pairs for coordinate in range(2)], dtype = int).reshape((-1, 2))
+        self.friction_indices = np.array([self.control_offset + contact_index * self.M + 3 * foot + force for foot, contact_index in self.friction_contacts for force in range(3)], dtype = int).reshape((-1, 3))
+        self.build_jacobian_structure()
+
+    def build_jacobian_structure(self):
+        pattern = np.zeros((self.eq_dim + self.ineq_dim, self.x_dim), dtype = bool)
+        for k in range(self.K - 1):
+            rows = np.arange(k * self.body_state_dim, (k + 1) * self.body_state_dim)[:, None]
+            pattern[rows, np.arange(k * self.N, (k + 1) * self.N)[None, :]] = True
+            pattern[rows, np.arange((k + 1) * self.N, (k + 1) * self.N + self.body_state_dim)[None, :]] = True
+            pattern[rows, np.arange(self.control_offset + k * self.M, self.control_offset + (k + 1) * self.M)[None, :]] = True
+        for counter, (foot, contact_index) in enumerate(self.fix_feet_pairs):
+            rows = self.fix_offset + 2 * counter + np.arange(2)
+            for coordinate in range(2):
+                pattern[rows, contact_index * self.N + self.body_state_dim + 3 * foot + coordinate] = True
+                pattern[rows, (contact_index + 1) * self.N + self.body_state_dim + 3 * foot + coordinate] = True
+        for k in range(self.K):
+            pattern[self.quat_offset + k, k * self.N + self.body_com_dim : k * self.N + self.body_com_dim + 4] = True
+            for foot in range(self.feet_number):
+                if self.legs_length_eq_const_enabled:
+                    row = self.legs_length_offset + k * self.feet_number + foot
+                    pattern[row, k * self.N : k * self.N + self.body_position_dim] = True
+                    pattern[row, k * self.N + self.body_com_dim : k * self.N + self.body_com_dim + 4] = True
+                    pattern[row, k * self.N + self.body_state_dim + 3 * foot : k * self.N + self.body_state_dim + 3 * (foot + 1)] = True
+                row = self.legs_bounds_offset + k * self.feet_state_dim + 3 * foot
+                columns = np.concatenate((np.arange(k * self.N, k * self.N + self.body_position_dim), np.arange(k * self.N + self.body_state_dim + 3 * foot, k * self.N + self.body_state_dim + 3 * (foot + 1)), np.arange(k * self.N + self.body_com_dim, k * self.N + self.body_com_dim + 4)))
+                pattern[row : row + 3, columns] = True
+        for counter, (foot, contact_index) in enumerate(self.friction_contacts):
+            rows = self.friction_offset + 4 * counter + np.arange(4)
+            pattern[rows[:, None], (self.control_offset + contact_index * self.M + 3 * foot + np.arange(3))[None, :]] = True
+        self.jac_rows, self.jac_cols = np.nonzero(pattern)
+        self.jac_keys = self.jac_rows * self.x_dim + self.jac_cols
+        self.jacobian_values = np.zeros(len(self.jac_rows))
+        self.idx_dynamics_x0 = []
+        self.idx_dynamics_x1 = []
+        self.idx_dynamics_u = []
+        for k in range(self.K - 1):
+            rows = np.arange(k * self.body_state_dim, (k + 1) * self.body_state_dim)[:, None]
+            self.idx_dynamics_x0.append(self.jacobian_index(rows, np.arange(k * self.N, (k + 1) * self.N)[None, :]))
+            self.idx_dynamics_x1.append(self.jacobian_index(rows, np.arange((k + 1) * self.N, (k + 1) * self.N + self.body_state_dim)[None, :]))
+            self.idx_dynamics_u.append(self.jacobian_index(rows, np.arange(self.control_offset + k * self.M, self.control_offset + (k + 1) * self.M)[None, :]))
+        self.idx_fix_current = self.jacobian_index(np.arange(self.fix_offset, self.fix_offset + self.fix_feet_dim).reshape((-1, 2, 1)), self.fix_current_indices.reshape((-1, 1, 2)))
+        self.idx_fix_next = self.jacobian_index(np.arange(self.fix_offset, self.fix_offset + self.fix_feet_dim).reshape((-1, 2, 1)), self.fix_next_indices.reshape((-1, 1, 2)))
+        self.idx_quaternion = np.array([self.jacobian_index(self.quat_offset + k, k * self.N + self.body_com_dim + np.arange(4)) for k in range(self.K)])
+        self.idx_friction = np.array([self.jacobian_index((self.friction_offset + 4 * counter + np.arange(4))[:, None], (self.control_offset + contact_index * self.M + 3 * foot + np.arange(3))[None, :]) for counter, (foot, contact_index) in enumerate(self.friction_contacts)])
+        self.idx_legs_bounds = np.array([[self.jacobian_index((self.legs_bounds_offset + k * self.feet_state_dim + 3 * foot + np.arange(3))[:, None], np.concatenate((np.arange(k * self.N, k * self.N + self.body_position_dim), np.arange(k * self.N + self.body_state_dim + 3 * foot, k * self.N + self.body_state_dim + 3 * (foot + 1)), np.arange(k * self.N + self.body_com_dim, k * self.N + self.body_com_dim + 4)))[None, :]) for foot in range(self.feet_number)] for k in range(self.K)])
+        self.idx_legs_length = []
+        if self.legs_length_eq_const_enabled:
+            for k in range(self.K):
+                rows = self.legs_length_offset + k * self.feet_number + np.arange(self.feet_number)
+                self.idx_legs_length.append((self.jacobian_index(rows[:, None], np.arange(k * self.N, k * self.N + self.body_position_dim)[None, :]), self.jacobian_index(rows[:, None], np.arange(k * self.N + self.body_com_dim, k * self.N + self.body_com_dim + 4)[None, :]), [self.jacobian_index(rows[foot], np.arange(k * self.N + self.body_state_dim + 3 * foot, k * self.N + self.body_state_dim + 3 * (foot + 1))) for foot in range(self.feet_number)]))
+        self.jacobian_values[self.idx_fix_current] = np.broadcast_to(-np.eye(2), self.idx_fix_current.shape)
+        self.jacobian_values[self.idx_fix_next] = np.broadcast_to(np.eye(2), self.idx_fix_next.shape)
+        if len(self.friction_contacts): self.jacobian_values[self.idx_friction] = np.broadcast_to(self.friction_jac, self.idx_friction.shape)
+
+    def jacobian_index(self, rows, cols):
+        row_array = np.asarray(rows)
+        col_array = np.asarray(cols)
+        keys = (row_array * self.x_dim + col_array).ravel().astype(int)
+        return np.searchsorted(self.jac_keys, keys).reshape(np.broadcast(row_array, col_array).shape)
+
     def objective(self, x):  # define the objective/cost function
         return 0.  # return the objective/cost function
 
     def gradient(self, x):  # compute the gradient of the objective/cost function
-        grad = np.zeros((self.x_dim, 1))
-        return grad  # return the gradient of the objective/cost function
+        return np.zeros(self.x_dim)  # return the gradient of the objective/cost function
+
+    def jacobianstructure(self):
+        return self.jac_rows, self.jac_cols
 
     def constraints(self, x):  # define the constraints (equality and inequality constraints)
-        x = x.reshape((self.x_dim, 1))  # reshape the optimization variables vector x to a column vector
-        c = np.zeros((self.eq_dim + self.ineq_dim, 1))  # initialize the equality and inequality constraints
-        
-        # the dynamics equality constraints
+        x = np.asarray(x).reshape((self.x_dim,))
+        c = np.zeros(self.eq_dim + self.ineq_dim)
+        states = x[:self.K * self.N].reshape((self.K, self.N))
+        com = states[:, :self.body_position_dim]
+        feet = states[:, self.body_state_dim:].reshape((self.K, self.feet_number, 3))
         for k in range(self.K - 1):
-            contactsk = self.feet_phases[:, k]  # the contacts of the feet at the current knot point k
-            xk0 = x[k * self.N : (k + 1) * self.N]  # the state at the current knot point k
-            xk1 = x[(k + 1) * self.N : (k + 2) * self.N]  # the state at the next knot point k + 1
-            uk = x[self.K * self.N + k * self.M : self.K * self.N + (k + 1) * self.M]  # the control input at the current knot point k
+            contactsk = self.feet_phases[:, k]
+            xk0 = states[k]
+            uk = x[self.control_offset + k * self.M : self.control_offset + (k + 1) * self.M]
             if self.dynamics_integration_method == "Euler":
-                x_new = xk0[:self.body_state_dim] + self.dynamics(xk0, uk, contactsk) * self.dt  # the new state at the next knot point k + 1, using euler integration
+                x_new = xk0[:self.body_state_dim] + self.dynamics(xk0, uk, contactsk).reshape((self.body_state_dim,)) * self.dt
             elif self.dynamics_integration_method == "Runge-Kutta 4th order":
-                x_new = runge_kutta_4th_order(xk0, uk, self.dynamics, contactsk, self.dt)  # the new state at the next knot point k + 1, using runge-kutta 4th order integration
-            c[k * self.body_state_dim : (k + 1) * self.body_state_dim] = xk1[:self.body_state_dim] - x_new  # the dynamics equality constraint at the current knot point k
-        
-        # the feet equality constraints to fix the feet positions when the feet are in contact with the ground
-        c_index = (self.K - 1) * self.body_state_dim  # the index of the feet equality constraints
-        counter = 0  # the counter for the feet equality constraints
-        for foot in range(self.feet_number):
-            for k in range(len(self.contact_indexes[foot])):
-                contact_index = self.contact_indexes[foot][k]  # the indexes for the contact feet phases of the current foot
-                if contact_index < self.K - 1 and self.feet_phases[foot][contact_index + 1] == True:  # if the contact phase is not the last phase and the next phase is also a contact phase
-                    footk0 = x[contact_index * self.N + self.body_state_dim + 3 * foot : contact_index * self.N + self.body_state_dim + 3 * foot + 2]  # the (x, y) terrain position of the foot at the current knot point contact_index
-                    footk1 = x[(contact_index + 1) * self.N + self.body_state_dim + 3 * foot : (contact_index + 1) * self.N + self.body_state_dim + 3 * foot + 2]  # the (x, y) terrain position of the foot at the next knot point contact_index + 1
-                    c[c_index + 2 * counter : c_index + 2 * (counter + 1)] = footk1 - footk0  # the feet equality constraints to fix the feet positions at the same (x, y) position on the terrain when the feet are in contact with the ground
-                    counter += 1  # increase by 1 the counter for the feet equality constraints
-        
-        # the quaternion normalization equality constraints
-        c_index = (self.K - 1) * self.body_state_dim + self.fix_feet_dim  # the index of the quaternion normalization equality constraints
-        for k in range(self.K):
-            qk = x[k * self.N + self.body_com_dim: k * self.N + self.body_com_dim + 4]  # the quaternion-based representation of the body orientation at the current knot point k
-            c[c_index + k] = float(qk.T @ qk) - 1.  # the quaternion normalization equality constraint at the current knot point k
-        
-        # the legs length equality constraints
+                x_new = runge_kutta_4th_order(xk0, uk, self.dynamics, contactsk, self.dt).reshape((self.body_state_dim,))
+            c[k * self.body_state_dim : (k + 1) * self.body_state_dim] = states[k + 1, :self.body_state_dim] - x_new
+        if len(self.fix_feet_pairs): c[self.fix_offset : self.fix_offset + self.fix_feet_dim] = (x[self.fix_next_indices] - x[self.fix_current_indices]).ravel()
+        q = states[:, self.body_com_dim : self.body_com_dim + 4]
+        c[self.quat_offset : self.quat_offset + self.K] = np.einsum('ij,ij->i', q, q) - 1.
+        rotations = np.array([q_to_R(qk) for qk in q])
         if self.legs_length_eq_const_enabled:
-            c_index = (self.K - 1) * self.body_state_dim + self.fix_feet_dim + self.K  # the index of the legs length equality constraints
-            for k in range(self.K):
-                qk = x[k * self.N + self.body_com_dim: k * self.N + self.body_com_dim + 4]  # the quaternion-based representation of the body orientation at the current knot point k
-                Rk = q_to_R(qk)  # the rotation matrix of the body orientation at the current knot point k
-                comk = x[k * self.N : k * self.N + self.body_position_dim]  # the center of mass position (body position) at the current knot point k
-                for leg in range(self.feet_number):
-                    legk_top_point = Rk @ self.legs_top_points_reference[leg].reshape((3, 1)) + comk.reshape((3, 1))  # the position of the top point of the current leg at the current knot point k
-                    footk = x[k * self.N + self.body_state_dim + 3 * leg : k * self.N + self.body_state_dim + 3 * (leg + 1)].reshape((3, 1))  # the position of the current foot at the current knot point k
-                    c[c_index + k * self.feet_number + leg] = float((legk_top_point - footk).T @ (legk_top_point - footk)) - self.legs_height ** 2  # the legs length equality constraints
-
-        # the inequality constraints for the friction cones
-        c_index = self.eq_dim  # the index of the inequality constraints for the friction cones
-        counter = 0  # the counter for the inequality constraints for the friction cones
-        for foot in range(self.feet_number):
-            for k in range(len(self.contact_indexes[foot])):
-                contact_index = self.contact_indexes[foot][k]  # the indexes for the contact feet phases of the current foot
-                u = x[self.K * self.N + contact_index * self.M + 3 * foot : self.K * self.N + contact_index * self.M + 3 * (foot + 1)]  # the force applied to the current foot at the current knot point contact_index
-                friction_force_x = float(self.tx.T @ u)  # the x component of the friction force
-                friction_force_y = float(self.ty.T @ u)  # the y component of the friction force
-                max_static_friction_force = self.mu * float(self.nz.T @ u)  # the maximum static friction force
-                c[c_index + 4 * counter] = friction_force_x - max_static_friction_force  # the first inequality constraint for the x component of the friction force
-                c[c_index + 4 * counter + 1] = -friction_force_x - max_static_friction_force  # the second inequality constraint for the x component of the friction force
-                c[c_index + 4 * counter + 2] = friction_force_y - max_static_friction_force  # the third inequality constraint for the y component of the friction force
-                c[c_index + 4 * counter + 3] = -friction_force_y - max_static_friction_force  # the fourth inequality constraint for the y component of the friction force
-                counter += 1  # increase by 1 the counter for the inequality constraints for the friction cones
-        
-        # the inequality constraints for the feet/legs bounds
-        c_index = self.eq_dim + self.feet_forces_dim  # the index of the inequality constraints for the feet/legs bounds
-        for k in range(self.K):
-            qk = x[k * self.N + self.body_com_dim: k * self.N + self.body_com_dim + 4]  # the quaternion-based representation of the body orientation at the current knot point k
-            Rk = q_to_R(qk)  # the rotation matrix of the body orientation at the current knot point k
-            comk = x[k * self.N : k * self.N + self.body_position_dim]  # the center of mass position (body position) at the current knot point k
-            for foot in range(self.feet_number):
-                footk = x[k * self.N + self.body_state_dim + 3 * foot : k * self.N + self.body_state_dim + 3 * (foot + 1)]  # the position of the current foot at the current knot point k
-                c[c_index + k * self.feet_state_dim + 3 * foot : c_index + k * self.feet_state_dim + 3 * (foot + 1)] = Rk.T @ (footk - comk)  # the inequality constraints for the feet/legs bounds
-        
-        return c  # return the constraints
+            leg_top = np.einsum('kij,lj->kli', rotations, self.legs_top_points_reference) + com[:, None, :]
+            leg_difference = leg_top - feet
+            c[self.legs_length_offset : self.legs_length_offset + self.K * self.feet_number] = np.einsum('kli,kli->kl', leg_difference, leg_difference).ravel() - self.legs_height ** 2
+        if len(self.friction_contacts):
+            forces = x[self.friction_indices]
+            c[self.friction_offset : self.friction_offset + 4 * len(self.friction_contacts)] = np.stack((forces[:, 0] - self.mu * forces[:, 2], -forces[:, 0] - self.mu * forces[:, 2], forces[:, 1] - self.mu * forces[:, 2], -forces[:, 1] - self.mu * forces[:, 2]), axis = 1).ravel()
+        c[self.legs_bounds_offset : self.legs_bounds_offset + self.K * self.feet_state_dim] = np.einsum('kji,kfj->kfi', rotations, feet - com[:, None, :]).ravel()
+        return c
 
     def jacobian(self, x):  # compute the Jacobian of the constraints
-        x = x.reshape((self.x_dim, 1))  # reshape the optimization variables vector x to a column vector
-        J = np.zeros((self.eq_dim + self.ineq_dim, self.x_dim))  # initialize the Jacobian of the constraints
-
-        # compute the Jacobian for the dynamics equality constraints
+        x = np.asarray(x).reshape((self.x_dim,))
+        values = self.jacobian_values
+        states = x[:self.K * self.N].reshape((self.K, self.N))
+        com = states[:, :self.body_position_dim]
+        feet = states[:, self.body_state_dim:].reshape((self.K, self.feet_number, 3))
         for k in range(self.K - 1):
-            contactsk = self.feet_phases[:, k]  # the contacts of the feet at the current knot point k
-            xk0 = x[k * self.N : (k + 1) * self.N]  # the state at the current knot point k
-            uk = x[self.K * self.N + k * self.M : self.K * self.N + (k + 1) * self.M]  # the control input at the current knot point k
+            contactsk = self.feet_phases[:, k]
+            xk0 = states[k]
+            uk = x[self.control_offset + k * self.M : self.control_offset + (k + 1) * self.M]
             if self.dynamics_integration_method == "Euler":
-                # the Jacobian for the dynamics equality constraints with respect to the state xk0
-                J[k * self.body_state_dim : (k + 1) * self.body_state_dim, k * self.N : (k + 1) * self.N] = -np.eye(self.body_state_dim, self.N) - self.dynamics_dx(xk0, uk, contactsk) * self.dt  # euler integration
-                # the Jacobian for the dynamics equality constraints with respect to the state xk1
-                J[k * self.body_state_dim : (k + 1) * self.body_state_dim, (k + 1) * self.N : (k + 2) * self.N] = np.eye(self.body_state_dim, self.N)  # euler integration
-                # the Jacobian for the dynamics equality constraints with respect to the control input uk
-                J[k * self.body_state_dim : (k + 1) * self.body_state_dim, self.K * self.N + k * self.M : self.K * self.N + (k + 1) * self.M] = -self.dynamics_du(xk0, uk, contactsk) * self.dt  # euler integration
+                dynamics_x = -self.eye_body_state_N - self.dynamics_dx(xk0, uk, contactsk) * self.dt
+                dynamics_u = -self.dynamics_du(xk0, uk, contactsk) * self.dt
             elif self.dynamics_integration_method == "Runge-Kutta 4th order":
-                drkdyn_dx, drkdyn_du = runge_kutta_4th_order_jacobians(xk0, uk, self.dynamics, self.dynamics_dx, self.dynamics_du, contactsk, self.dt)  # the jacobians of the dynamics at the current knot point k
-                # the Jacobian for the dynamics equality constraints with respect to the state xk0
-                J[k * self.body_state_dim : (k + 1) * self.body_state_dim, k * self.N : (k + 1) * self.N] = -drkdyn_dx  # runge-kutta 4th order integration
-                # the Jacobian for the dynamics equality constraints with respect to the state xk1
-                J[k * self.body_state_dim : (k + 1) * self.body_state_dim, (k + 1) * self.N : (k + 2) * self.N] = np.eye(self.body_state_dim, self.N)  # runge-kutta 4th order integration
-                # the Jacobian for the dynamics equality constraints with respect to the control input uk
-                J[k * self.body_state_dim : (k + 1) * self.body_state_dim, self.K * self.N + k * self.M : self.K * self.N + (k + 1) * self.M] = -drkdyn_du  # runge-kutta 4th order integration
-
-        # compute the Jacobian for the feet equality constraints to fix the feet positions when the feet are in contact with the ground
-        c_index = (self.K - 1) * self.body_state_dim  # the index of the feet equality constraints
-        counter = 0  # the counter for the feet equality constraints
-        for foot in range(self.feet_number):
-            for k in range(len(self.contact_indexes[foot])):
-                contact_index = self.contact_indexes[foot][k]  # the indexes for the contact feet phases of the current foot
-                if contact_index < self.K - 1 and self.feet_phases[foot][contact_index + 1] == True:  # if the contact phase is not the last phase and the next phase is also a contact phase
-                    # the Jacobian for the fix feet equality constraints with respect to the feet x and y positions at the current knot point contact_index
-                    J[c_index + 2 * counter : c_index + 2 * (counter + 1), contact_index * self.N + self.body_state_dim + 3 * foot : contact_index * self.N + self.body_state_dim + 3 * foot + 2] = -np.eye(2)
-                    # the Jacobian for the fix feet equality constraints with respect to the feet x and y positions at the next knot point contact_index + 1
-                    J[c_index + 2 * counter : c_index + 2 * (counter + 1), (contact_index + 1) * self.N + self.body_state_dim + 3 * foot : (contact_index + 1) * self.N + self.body_state_dim + 3 * foot + 2] = np.eye(2)
-                    counter += 1  # increase by 1 the counter for the feet equality constraints
-
-        # compute the Jacobian for quaternion normalization equality constraints
-        c_index = (self.K - 1) * self.body_state_dim + self.fix_feet_dim  # the index of the quaternion normalization equality constraints
-        for k in range(self.K):
-            qk = x[k * self.N + self.body_com_dim: k * self.N + self.body_com_dim + 4]  # the quaternion-based representation of the body orientation at the current knot point k
-            # the Jacobian for the quaternion normalization equality constraints with respect to the quaternion-based representation of the body orientation at the current knot point k
-            J[c_index + k, k * self.N + self.body_com_dim : k * self.N + self.body_com_dim + 4] = 2 * qk.T
-
-        # compute the Jacobian for the legs length equality constraints
+                dynamics_x, dynamics_u = runge_kutta_4th_order_jacobians(xk0, uk, self.dynamics, self.dynamics_dx, self.dynamics_du, contactsk, self.dt)
+                dynamics_x = -dynamics_x
+                dynamics_u = -dynamics_u
+            values[self.idx_dynamics_x0[k].ravel()] = dynamics_x.ravel()
+            values[self.idx_dynamics_x1[k].ravel()] = self.eye_body_state.ravel()
+            values[self.idx_dynamics_u[k].ravel()] = dynamics_u.ravel()
+        if len(self.fix_feet_pairs):
+            values[self.idx_fix_current] = np.broadcast_to(-np.eye(2), self.idx_fix_current.shape)
+            values[self.idx_fix_next] = np.broadcast_to(np.eye(2), self.idx_fix_next.shape)
+        q = states[:, self.body_com_dim : self.body_com_dim + 4]
+        for k in range(self.K): values[self.idx_quaternion[k]] = 2. * q[k]
+        rotations = np.array([q_to_R(qk) for qk in q])
         if self.legs_length_eq_const_enabled:
-            c_index = (self.K - 1) * self.body_state_dim + self.fix_feet_dim + self.K  # the index of the legs length equality constraints
+            leg_top = np.einsum('kij,lj->kli', rotations, self.legs_top_points_reference) + com[:, None, :]
+            leg_difference = leg_top - feet
             for k in range(self.K):
-                qk = x[k * self.N + self.body_com_dim: k * self.N + self.body_com_dim + 4]  # the quaternion-based representation of the body orientation at the current knot point k
-                Rk = q_to_R(qk)  # the rotation matrix of the body orientation at the current knot point k
-                comk = x[k * self.N : k * self.N + self.body_position_dim]  # the center of mass position (body position) at the current knot point k
-                for leg in range(self.feet_number):
-                    legk_top_point = Rk @ self.legs_top_points_reference[leg].reshape((3, 1)) + comk.reshape((3, 1))  # the position of the top point of the current leg at the current knot point k
-                    footk = x[k * self.N + self.body_state_dim + 3 * leg : k * self.N + self.body_state_dim + 3 * (leg + 1)].reshape((3, 1))  # the position of the current foot at the current knot point k
-                    # the Jacobian for the legs length equality constraints with respect to the center of mass position (body position) at the current knot point k
-                    J[c_index + k * self.feet_number + leg, k * self.N : k * self.N + self.body_position_dim] = 2 * (legk_top_point - footk).T
-                    # the Jacobian for the legs length equality constraints with respect to the quaternion-based representation of the body orientation at the current knot point k
-                    J[c_index + k * self.feet_number + leg, k * self.N + self.body_com_dim : k * self.N + self.body_com_dim + 4] = 2 * (legk_top_point - footk).T @ dRt_dq(qk, self.legs_top_points_reference[leg].reshape((3, 1)))
-                    # the Jacobian for the legs length equality constraints with respect to the position of the current foot at the current knot point k
-                    J[c_index + k * self.feet_number + leg, k * self.N + self.body_state_dim + 3 * leg : k * self.N + self.body_state_dim + 3 * (leg + 1)] = -2 * (legk_top_point - footk).T
-
-        # compute the Jacobian for the inequality constraints for the friction cones
-        c_index = self.eq_dim  # the index of the inequality constraints for the friction cones
-        counter = 0  # the counter for the inequality constraints for the friction cones
-        for foot in range(self.feet_number):
-            for k in range(len(self.contact_indexes[foot])):
-                contact_index = self.contact_indexes[foot][k]  # the indexes for the contact feet phases of the current foot
-                # the Jacobian for the inequality constraints for the friction cones with respect to the force applied to the current foot at the current knot point contact_index
-                J[c_index + 4 * counter, self.K * self.N + contact_index * self.M + 3 * foot : self.K * self.N + contact_index * self.M + 3 * (foot + 1)] = (self.tx - self.mu * self.nz).T
-                J[c_index + 4 * counter + 1, self.K * self.N + contact_index * self.M + 3 * foot : self.K * self.N + contact_index * self.M + 3 * (foot + 1)] = (-self.tx - self.mu * self.nz).T
-                J[c_index + 4 * counter + 2, self.K * self.N + contact_index * self.M + 3 * foot : self.K * self.N + contact_index * self.M + 3 * (foot + 1)] = (self.ty - self.mu * self.nz).T
-                J[c_index + 4 * counter + 3, self.K * self.N + contact_index * self.M + 3 * foot : self.K * self.N + contact_index * self.M + 3 * (foot + 1)] = (-self.ty - self.mu * self.nz).T
-                counter += 1  # increase by 1 the counter for the inequality constraints for the friction cones
-
-        # compute the Jacobian for the inequality constraints for the feet/legs bounds
-        c_index = self.eq_dim + self.feet_forces_dim  # the index of the inequality constraints for the feet/legs bounds
+                idx_com, idx_quaternion, idx_foot = self.idx_legs_length[k]
+                values[idx_com] = (2. * leg_difference[k]).reshape((self.feet_number, 3))
+                values[idx_quaternion] = np.array([2. * leg_difference[k, foot] @ dRt_dq(q[k], self.legs_top_points_reference[foot]) for foot in range(self.feet_number)])
+                for foot in range(self.feet_number): values[idx_foot[foot]] = -2. * leg_difference[k, foot]
+        if len(self.friction_contacts): values[self.idx_friction] = np.broadcast_to(self.friction_jac, self.idx_friction.shape)
         for k in range(self.K):
-            qk = x[k * self.N + self.body_com_dim: k * self.N + self.body_com_dim + 4]  # the quaternion-based representation of the body orientation at the current knot point k
-            Rk = q_to_R(qk)  # the rotation matrix of the body orientation at the current knot point k
-            comk = x[k * self.N : k * self.N + self.body_position_dim]  # the center of mass position (body position) at the current knot point k
             for foot in range(self.feet_number):
-                footk = x[k * self.N + self.body_state_dim + 3 * foot : k * self.N + self.body_state_dim + 3 * (foot + 1)]  # the position of the current foot at the current knot point k
-                # the Jacobian for the inequality constraints for the feet/legs bounds with respect to the body position at the current knot point k
-                J[c_index + k * self.feet_state_dim + 3 * foot : c_index + k * self.feet_state_dim + 3 * (foot + 1), k * self.N : k * self.N + self.body_position_dim] = -Rk.T
-                # the Jacobian for the inequality constraints for the feet/legs bounds with respect to the feet position at the current knot point k
-                J[c_index + k * self.feet_state_dim + 3 * foot : c_index + k * self.feet_state_dim + 3 * (foot + 1), k * self.N + self.body_state_dim + 3 * foot : k * self.N + self.body_state_dim + 3 * (foot + 1)] = Rk.T
-                # the Jacobian for the inequality constraints for the feet/legs bounds with respect to the quaternion-based representation of the body orientation at the current knot point k
-                J[c_index + k * self.feet_state_dim + 3 * foot : c_index + k * self.feet_state_dim + 3 * (foot + 1), k * self.N + self.body_com_dim : k * self.N + self.body_com_dim + 4] = dRTt_dq(qk, footk - comk)
-        
-        return J  # return the Jacobian of the constraints
+                relative_position = feet[k, foot] - com[k]
+                values[self.idx_legs_bounds[k, foot].ravel()] = np.concatenate((-rotations[k].T, rotations[k].T, dRTt_dq(q[k], relative_position)), axis = 1).ravel()
+        return values
 
     def intermediate(self, alg_mod, iter_count, obj_value, inf_pr, inf_du, mu, d_norm, regularization_size, alpha_du, alpha_pr, ls_trials):  # print info
         print("Objective value at iteration #%d is - %g" % (iter_count, obj_value))  # print the objective value for each iteration
@@ -1255,41 +1219,45 @@ def dRTt_dq(q, t):  # the partial derivative of the vector R^T(q)*t (where R^T(q
     return deriv  # return the partial derivative of the vector R^T(q)*t with respect to the quaternion q
 def dRt_dq(q, t):  # the partial derivative of the vector R(q)*t with respect to the quaternion q
     q = q.reshape((4,)); t = t.reshape((3,))
-    s = q[0]; v1 = q[1]; v2 = q[2]; v3 = q[3]; t1 = t[0]; t2 = t[1]; t3 = t[2]  # extract the elements of the quaternion q and the vector t
-    deriv = np.zeros((3, 4))
-    deriv[0, 0] = 4. * s * t1 - 2. * v3 * t2 + 2. * v2 * t3; deriv[0, 1] = 4. * v1 * t1 + 2. * v2 * t2 + 2. * v3 * t3; deriv[0, 2] = 2. * v1 * t2 + 2. * s * t3; deriv[0, 3] = 2. * s * t2 - 2. * v1 * t3  # the first row
-    deriv[1, 0] = 2. * v3 * t1 + 4. * s * t2 - 2. * v1 * t3; deriv[1, 1] = 2. * v2 * t1 - 2. * s * t3; deriv[1, 2] = 2. * v1 * t1 + 4. * v2 * t2 + 2. * v3 * t3; deriv[1, 3] = 2. * s * t1 + 2. * v2 * t3  # the second row
-    deriv[2, 0] = -2. * v2 * t1 + 2. * v1 * t2 + 4. * s * t3; deriv[2, 1] = 2. * v3 * t1 + 2. * s * t2; deriv[2, 2] = -2. * s * t1 + 2. * v3 * t2; deriv[2, 3] = 2. * v1 * t1 + 2. * v2 * t2 + 4. * v3 * t3  # the third row
-    return deriv  # return the partial derivative of the vector R(q)*t with respect to the quaternion q
+    return dRTt_dq(np.array([q[0], -q[1], -q[2], -q[3]]), t) * np.array([1., -1., -1., -1.])  # return the partial derivative of the vector R(q)*t with respect to the quaternion q
 def runge_kutta_4th_order(xk, uk, dynamics, contactsk, dt):  # runge-kutta 4th order integration
     xk = xk.reshape((-1, 1)); uk = uk.reshape((-1, 1))  # reshape the state and control input vectors to column vectors
-    N = xk.shape[0]; M = uk.shape[0]; body_state_dim = 13
-    feet_pos = xk[body_state_dim : N].reshape((N - body_state_dim, 1))
-    f1 = dynamics(xk, uk, contactsk); f1 = np.vstack((f1, feet_pos))
-    f2 = dynamics(xk + f1 * dt / 2., uk, contactsk); f2 = np.vstack((f2, feet_pos))
-    f3 = dynamics(xk + f2 * dt / 2., uk, contactsk); f3 = np.vstack((f3, feet_pos))
-    f4 = dynamics(xk + f3 * dt, uk, contactsk); f4 = np.vstack((f4, feet_pos))
+    N = xk.shape[0]; body_state_dim = 13
+    feet_derivative = np.zeros((N - body_state_dim, 1))
+    f1 = np.vstack((dynamics(xk, uk, contactsk), feet_derivative))
+    x2 = xk + dt / 2. * f1
+    f2 = np.vstack((dynamics(x2, uk, contactsk), feet_derivative))
+    x3 = xk + dt / 2. * f2
+    f3 = np.vstack((dynamics(x3, uk, contactsk), feet_derivative))
+    x4 = xk + dt * f3
+    f4 = np.vstack((dynamics(x4, uk, contactsk), feet_derivative))
     x = xk + dt/6. * (f1 + 2.*f2 + 2.*f3 + f4)
     return x[:body_state_dim]  # return the body state at the next knot point
 def runge_kutta_4th_order_jacobians(xk, uk, dynamics, dynamics_dx, dynamics_du, contactsk, dt):  # compute the partial derivatives of the runge-kutta 4th order integration wrt xk and uk
     xk = xk.reshape((-1, 1)); uk = uk.reshape((-1, 1))  # reshape the state and control input vectors to column vectors
     N = xk.shape[0]; M = uk.shape[0]; body_state_dim = 13
-    feet_pos = xk[body_state_dim : N].reshape((N - body_state_dim, 1))
-    f1 = dynamics(xk, uk, contactsk); f1 = np.vstack((f1, feet_pos))
-    f2 = dynamics(xk+dt/2.*f1, uk, contactsk); f2 = np.vstack((f2, feet_pos))
-    f3 = dynamics(xk+dt/2.*f2, uk, contactsk); f3 = np.vstack((f3, feet_pos))
     I = np.eye(N)
-    df1_dx = dynamics_dx(xk, uk, contactsk); df1_dx = np.vstack((df1_dx, np.zeros((N - body_state_dim, N))))
-    df2_dx = dynamics_dx(xk+dt/2.*f1, uk, contactsk) @ (I + dt/2.*df1_dx); df2_dx = np.vstack((df2_dx, np.zeros((N - body_state_dim, N))))
-    df3_dx = dynamics_dx(xk+dt/2.*f2, uk, contactsk) @ (I + dt/2.*df2_dx); df3_dx = np.vstack((df3_dx, np.zeros((N - body_state_dim, N))))
-    df4_dx = dynamics_dx(xk+dt*f3, uk, contactsk) @ (I + dt*df3_dx); df4_dx = np.vstack((df4_dx, np.zeros((N - body_state_dim, N))))
-    A = I + dt/6.*(df1_dx + 2.*df2_dx + 2.*df3_dx + df4_dx)  # compute the partial derivative of the runge-kutta 4th order integration wrt xk (Jacobian A)
-    df1_du = dynamics_du(xk, uk, contactsk); df1_du = np.vstack((df1_du, np.zeros((N - body_state_dim, M))))
-    df2_du = dt/2.*dynamics_dx(xk+dt/2.*f1, uk, contactsk) @ df1_du + dynamics_du(xk+dt/2.*f1, uk, contactsk); df2_du = np.vstack((df2_du, np.zeros((N - body_state_dim, M))))
-    df3_du = dt/2.*dynamics_dx(xk+dt/2.*f2, uk, contactsk) @ df2_du + dynamics_du(xk+dt/2.*f2, uk, contactsk); df3_du = np.vstack((df3_du, np.zeros((N - body_state_dim, M))))
-    df4_du = dt*dynamics_dx(xk+dt*f3, uk, contactsk) @ df3_du + dynamics_du(xk+dt*f3, uk, contactsk); df4_du = np.vstack((df4_du, np.zeros((N - body_state_dim, M))))
-    B = dt/6.*(df1_du + 2.*df2_du + 2.*df3_du + df4_du)  # compute the partial derivative of the runge-kutta 4th order integration wrt uk (Jacobian B)
-    return A[:body_state_dim, :], B[:body_state_dim, :]  # return the partial derivatives of the runge-kutta 4th order integration wrt xk and uk
+    feet_derivative_x = np.zeros((N - body_state_dim, N)); feet_derivative_u = np.zeros((N - body_state_dim, M))
+    f1 = np.vstack((dynamics(xk, uk, contactsk), np.zeros((N - body_state_dim, 1))))
+    x2 = xk + dt / 2. * f1
+    df1_dx = np.vstack((dynamics_dx(xk, uk, contactsk), feet_derivative_x))
+    df1_du = np.vstack((dynamics_du(xk, uk, contactsk), feet_derivative_u))
+    f2 = np.vstack((dynamics(x2, uk, contactsk), np.zeros((N - body_state_dim, 1))))
+    x3 = xk + dt / 2. * f2
+    dx2 = dynamics_dx(x2, uk, contactsk)
+    df2_dx = np.vstack((dx2 @ (I + dt / 2. * df1_dx), feet_derivative_x))
+    df2_du = np.vstack((dx2 @ (dt / 2. * df1_du) + dynamics_du(x2, uk, contactsk), feet_derivative_u))
+    f3 = np.vstack((dynamics(x3, uk, contactsk), np.zeros((N - body_state_dim, 1))))
+    x4 = xk + dt * f3
+    dx3 = dynamics_dx(x3, uk, contactsk)
+    df3_dx = np.vstack((dx3 @ (I + dt / 2. * df2_dx), feet_derivative_x))
+    df3_du = np.vstack((dx3 @ (dt / 2. * df2_du) + dynamics_du(x3, uk, contactsk), feet_derivative_u))
+    dx4 = dynamics_dx(x4, uk, contactsk)
+    df4_dx = np.vstack((dx4 @ (I + dt * df3_dx), feet_derivative_x))
+    df4_du = np.vstack((dx4 @ (dt * df3_du) + dynamics_du(x4, uk, contactsk), feet_derivative_u))
+    A = I + dt/6.*(df1_dx + 2.*df2_dx + 2.*df3_dx + df4_dx)
+    B = dt/6.*(df1_du + 2.*df2_du + 2.*df3_du + df4_du)
+    return A[:body_state_dim, :], B[:body_state_dim, :]
 
 
 # the code block below is used to create the quadruped robot simulation API window or windows, depending on the number of the program instances (windows) the user wants to be created
