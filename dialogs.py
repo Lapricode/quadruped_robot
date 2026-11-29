@@ -65,7 +65,7 @@ class ParameterDialog:
         self.top = tk.Toplevel(parent)
         self.top.title(title)
         self.top.transient(parent)
-        self.top.grab_set()
+        self.top.withdraw()
         self.top.resizable(True, True)
         self.top.protocol("WM_DELETE_WINDOW", self.cancel)
 
@@ -105,6 +105,13 @@ class ParameterDialog:
         ttk.Button(button_frame, text="Cancel", command=self.cancel).pack(side=tk.RIGHT)
         self.top.bind("<Return>", lambda event: self.apply())
         self.top.bind("<Escape>", lambda event: self.cancel())
+
+        self.top.update_idletasks()
+        self.top.deiconify()
+        self.top.lift()
+        self.top.wait_visibility()
+        self.top.grab_set()
+        self.top.focus_force()
 
     def apply(self):
         values = {}
