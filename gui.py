@@ -1,7 +1,6 @@
 import sys
 import tkinter as tk
 import tkinter.messagebox as ms
-import tkinter.simpledialog as sd
 
 import numpy as np
 
@@ -25,7 +24,6 @@ from config import (
     FRICTION_COEFFICIENT_BOUNDS,
     GAIT_PERIODS,
     GRAVITY_BOUNDS,
-    INERTIA_COMPONENT_BOUNDS,
     MASS_BOUNDS,
     MOVE_CONTACT_PHASES,
     MOVE_TYPES,
@@ -39,6 +37,7 @@ from config import (
     CYCLE_PERIODS,
     default_leg_bounds,
 )
+from dialogs import ask_parameters, choice, number
 from dynamics import INTEGRATION_METHODS, QuadrupedDynamics
 from math_utils import L_matrix, R_to_q, ZYX_to_R, q_to_R
 from optimization import LEG_LENGTH_MODES, ConstraintSettings, TrajectoryOptimization
@@ -97,7 +96,6 @@ class QuadrupedRobotApi:
         self.gravity_bounds = GRAVITY_BOUNDS
         self.I = np.copy(self.default_I)
         self.inv_I = np.linalg.inv(self.I)
-        self.I_components_bounds = INERTIA_COMPONENT_BOUNDS
         self.feet_pos = np.copy(self.default_feet_pos)
         self.feet_pos_bounds = FEET_POSITION_BOUNDS
         self.feet_height = self.default_feet_height
@@ -166,6 +164,9 @@ class QuadrupedRobotApi:
         self.reset_workspace()
         self.calculate_draw_new_quadruped_model()
         self.draw_next_workspace_frame()
+
+    def ask_fields(self, title, prompt, fields, validate=None):
+        return ask_parameters(self.root, title, prompt, fields, validate)
 
     def create_workspace_menus_options(self):
         self.workspace_height = 4 / 5 * self.root.winfo_screenheight()
@@ -496,42 +497,62 @@ class QuadrupedRobotApi:
         self.workspace.create_text(self.workspace_width / 2, self.workspace_height - 20, text=f"Pointing to: {self.pointing_to_point}", font="Calibri 12 bold", fill="black")
 
     def change_workspace_control_sensitivity(self, event=None):
-        self.workspace_sensitivity = self.alternate_matrix_elements(self.sensitivity_values, self.workspace_sensitivity)
-        self.change_control_sensitivity_button.configure(text=self.sensitivity_degrees[self.sensitivity_values.index(self.workspace_sensitivity)])
+        values = self.ask_fields(
+            "Workspace control sensitivity",
+            "Choose the workspace control sensitivity:",
+            [choice("sensitivity", "Control sensitivity", self.sensitivity_degrees, self.sensitivity_degrees[self.sensitivity_values.index(self.workspace_sensitivity)])],
+        )
+        if values is None:
+            return
+        self.workspace_sensitivity = self.sensitivity_values[self.sensitivity_degrees.index(values["sensitivity"])]
+        self.change_control_sensitivity_button.configure(text=values["sensitivity"])
+
+    def _change_axis_range(self, axis):
+        current = getattr(self, f"{axis}_axis_range")
+        values = self.ask_fields(
+            f"Change {axis.upper()} axis range",
+            f"Choose the {axis.upper()} axis range:",
+            [choice("axis_range", f"{axis.upper()} axis range", self.axis_range_values, current)],
+        )
+        if values is None:
+            return
+        setattr(self, f"{axis}_axis_range", values["axis_range"])
+        getattr(self, f"change_{axis}_axis_range_button").configure(text=values["axis_range"])
+        self.create_workspace_points_links()
+        self.apply_workspace_transformation()
 
     def change_x_axis_range(self, event=None):
-        self.x_axis_range = self.alternate_matrix_elements(self.axis_range_values, self.x_axis_range)
-        self.change_x_axis_range_button.configure(text=self.x_axis_range)
-        self.create_workspace_points_links()
-        self.apply_workspace_transformation()
+        self._change_axis_range("x")
 
     def change_y_axis_range(self, event=None):
-        self.y_axis_range = self.alternate_matrix_elements(self.axis_range_values, self.y_axis_range)
-        self.change_y_axis_range_button.configure(text=self.y_axis_range)
-        self.create_workspace_points_links()
-        self.apply_workspace_transformation()
+        self._change_axis_range("y")
 
     def change_z_axis_range(self, event=None):
-        self.z_axis_range = self.alternate_matrix_elements(self.axis_range_values, self.z_axis_range)
-        self.change_z_axis_range_button.configure(text=self.z_axis_range)
-        self.create_workspace_points_links()
-        self.apply_workspace_transformation()
+        self._change_axis_range("z")
+
+    def _change_display_state(self, attribute, button, title):
+        values = self.ask_fields(title, "Choose the display state:", [choice("state", "State", ["on", "off"], getattr(self, attribute))])
+        if values is None:
+            return
+        setattr(self, attribute, values["state"])
+        button.configure(text=values["state"])
 
     def show_axis_terrain(self, event=None):
-        self.axis_terrain_enable = self.alternate_matrix_elements(["on", "off"], self.axis_terrain_enable)
-        self.show_axis_terrain_button.configure(text=self.axis_terrain_enable)
+        self._change_display_state("axis_terrain_enable", self.show_axis_terrain_button, "Axis and terrain")
 
     def show_quadruped_robot(self, event=None):
-        self.quadruped_robot_enable = self.alternate_matrix_elements(["on", "off"], self.quadruped_robot_enable)
-        self.show_quadruped_robot_button.configure(text=self.quadruped_robot_enable)
+        self._change_display_state("quadruped_robot_enable", self.show_quadruped_robot_button, "Quadruped robot")
 
     def show_quadruped_points(self, event=None):
-        self.quadruped_points_enable = self.alternate_matrix_elements(["on", "off"], self.quadruped_points_enable)
-        self.show_quadruped_points_button.configure(text=self.quadruped_points_enable)
+        self._change_display_state("quadruped_points_enable", self.show_quadruped_points_button, "Quadruped points")
 
     def change_simulation_speed(self, event=None):
-        self.simulation_speed = self.alternate_matrix_elements(self.simulation_speed_values, self.simulation_speed)
-        self.change_simulation_speed_button.configure(text=self.simulation_speed_degrees[self.simulation_speed_values.index(self.simulation_speed)])
+        current = self.simulation_speed_degrees[self.simulation_speed_values.index(self.simulation_speed)]
+        values = self.ask_fields("Simulation speed", "Choose the simulation speed:", [choice("speed", "Simulation speed", self.simulation_speed_degrees, current)])
+        if values is None:
+            return
+        self.simulation_speed = self.simulation_speed_values[self.simulation_speed_degrees.index(values["speed"])]
+        self.change_simulation_speed_button.configure(text=values["speed"])
 
     def tilt_label(self):
         if self.max_body_tilt is None or self.max_body_tilt >= BODY_TILT_BOUNDS[1]:
@@ -544,91 +565,132 @@ class QuadrupedRobotApi:
         return f"{self.swing_clearance:.2f}"
 
     def change_integration_method(self, event=None):
-        self.integration_method = self.alternate_matrix_elements(self.integration_methods, self.integration_method)
+        values = self.ask_fields("Integrator", "Choose the integration method:", [choice("method", "Integration method", self.integration_methods, self.integration_method)])
+        if values is None:
+            return
+        self.integration_method = values["method"]
         self.change_integration_method_button.configure(text=self.integration_method)
 
+    def _change_optimization_constraints(self, event=None):
+        initial_tilt = BODY_TILT_BOUNDS[1] if self.max_body_tilt is None else self.max_body_tilt
+        values = self.ask_fields(
+            "Optimization constraints",
+            "Set all constraint parameters at once:",
+            [
+                number("mu", "Friction coefficient μ", self.friction_coefficient, FRICTION_COEFFICIENT_BOUNDS[0], FRICTION_COEFFICIENT_BOUNDS[1]),
+                number("max_tilt", "Maximum body tilt (degrees; 90 = off)", initial_tilt, BODY_TILT_BOUNDS[0], BODY_TILT_BOUNDS[1]),
+                number("clearance", "Swing clearance (m; 0 = off)", self.swing_clearance, SWING_CLEARANCE_BOUNDS[0], SWING_CLEARANCE_BOUNDS[1]),
+            ],
+        )
+        if values is None:
+            return
+        self.friction_coefficient = values["mu"]
+        self.max_body_tilt = None if values["max_tilt"] >= BODY_TILT_BOUNDS[1] else values["max_tilt"]
+        self.swing_clearance = values["clearance"]
+        self.change_friction_coefficient_button.configure(text=f"{self.friction_coefficient:.2f}")
+        self.change_max_body_tilt_button.configure(text=self.tilt_label())
+        self.change_swing_clearance_button.configure(text=self.clearance_label())
+
     def change_friction_coefficient(self, event=None):
-        value = sd.askfloat("Change friction coefficient", "Enter the friction coefficient μ:", initialvalue=self.friction_coefficient, minvalue=FRICTION_COEFFICIENT_BOUNDS[0], maxvalue=FRICTION_COEFFICIENT_BOUNDS[1], parent=self.root)
-        if value is not None:
-            self.friction_coefficient = value
-            self.change_friction_coefficient_button.configure(text=f"{value:.2f}")
+        self._change_optimization_constraints()
 
     def change_leg_length_mode(self, event=None):
-        self.leg_length_mode = self.alternate_matrix_elements(self.leg_length_modes, self.leg_length_mode)
+        values = self.ask_fields("Leg length constraint", "Choose the leg length constraint mode:", [choice("mode", "Leg length mode", self.leg_length_modes, self.leg_length_mode)])
+        if values is None:
+            return
+        self.leg_length_mode = values["mode"]
         self.change_leg_length_mode_button.configure(text=self.leg_length_mode)
 
     def change_max_body_tilt(self, event=None):
-        value = sd.askfloat("Change maximum body tilt", "Enter the maximum roll/pitch tilt (degrees, 90 = off):", initialvalue=BODY_TILT_BOUNDS[1] if self.max_body_tilt is None else self.max_body_tilt, minvalue=BODY_TILT_BOUNDS[0], maxvalue=BODY_TILT_BOUNDS[1], parent=self.root)
-        if value is not None:
-            self.max_body_tilt = None if value >= BODY_TILT_BOUNDS[1] else value
-            self.change_max_body_tilt_button.configure(text=self.tilt_label())
+        self._change_optimization_constraints()
 
     def change_swing_clearance(self, event=None):
-        value = sd.askfloat("Change swing clearance", "Enter the minimum swing foot height (m, 0 = off):", initialvalue=self.swing_clearance, minvalue=SWING_CLEARANCE_BOUNDS[0], maxvalue=SWING_CLEARANCE_BOUNDS[1], parent=self.root)
-        if value is not None:
-            self.swing_clearance = value
-            self.change_swing_clearance_button.configure(text=self.clearance_label())
+        self._change_optimization_constraints()
+
+    def _change_physical_parameters(self, event=None):
+        values = self.ask_fields(
+            "Quadruped physical parameters",
+            "Set the mass and gravity at once:",
+            [
+                number("mass", "Mass m (kg)", self.mass, self.mass_bounds[0], self.mass_bounds[1]),
+                number("gravity", "Gravity g (m/s^2)", self.g, self.gravity_bounds[0], self.gravity_bounds[1]),
+            ],
+        )
+        if values is None:
+            return
+        self.mass = values["mass"]
+        self.g = values["gravity"]
 
     def change_quadruped_mass(self, event=None):
-        mass = sd.askfloat("Change mass m", "Enter the quadruped robot mass (kg):", initialvalue=self.mass, minvalue=self.mass_bounds[0], maxvalue=self.mass_bounds[1], parent=self.root)
-        if mass is not None:
-            self.mass = mass
+        self._change_physical_parameters()
 
     def change_quadruped_gravity(self, event=None):
-        gravity = sd.askfloat("Change gravity g", "Enter the quadruped robot gravity (m/s^2):", initialvalue=self.g, minvalue=self.gravity_bounds[0], maxvalue=self.gravity_bounds[1], parent=self.root)
-        if gravity is not None:
-            self.g = gravity
+        self._change_physical_parameters()
+
+    def _change_inertia_parameters(self, event=None):
+        values = self.ask_fields(
+            "Inertia tensor",
+            "Set all inertia tensor components at once:",
+            [
+                number("Ixx", "Ixx (kg*m^2)", self.I[0][0], 0.0, None),
+                number("Iyy", "Iyy (kg*m^2)", self.I[1][1], 0.0, None),
+                number("Izz", "Izz (kg*m^2)", self.I[2][2], 0.0, None),
+                number("Ixy", "Ixy = Iyx (kg*m^2)", self.I[0][1]),
+                number("Ixz", "Ixz = Izx (kg*m^2)", self.I[0][2]),
+                number("Iyz", "Iyz = Izy (kg*m^2)", self.I[1][2]),
+            ],
+        )
+        if values is None:
+            return
+        self.I = np.array([
+            [values["Ixx"], values["Ixy"], values["Ixz"]],
+            [values["Ixy"], values["Iyy"], values["Iyz"]],
+            [values["Ixz"], values["Iyz"], values["Izz"]],
+        ], dtype=float)
 
     def change_quadruped_Ixx_inertia(self, event=None):
-        value = sd.askfloat("Change Ixx", "Enter the quadruped robot Ixx inertia (kg*m^2):", initialvalue=self.I[0][0], minvalue=0.0, maxvalue=self.I_components_bounds[1], parent=self.root)
-        if value is not None:
-            self.I[0][0] = value
+        self._change_inertia_parameters()
 
     def change_quadruped_Iyy_inertia(self, event=None):
-        value = sd.askfloat("Change Iyy", "Enter the quadruped robot Iyy inertia (kg*m^2):", initialvalue=self.I[1][1], minvalue=0.0, maxvalue=self.I_components_bounds[1], parent=self.root)
-        if value is not None:
-            self.I[1][1] = value
+        self._change_inertia_parameters()
 
     def change_quadruped_Izz_inertia(self, event=None):
-        value = sd.askfloat("Change Izz", "Enter the quadruped robot Izz inertia (kg*m^2):", initialvalue=self.I[2][2], minvalue=0.0, maxvalue=self.I_components_bounds[1], parent=self.root)
-        if value is not None:
-            self.I[2][2] = value
+        self._change_inertia_parameters()
 
     def change_quadruped_Ixy_inertia(self, event=None):
-        value = sd.askfloat("Change Ixy", "Enter the quadruped robot Ixy (=Iyx) inertia (kg*m^2):", initialvalue=self.I[0][1], minvalue=self.I_components_bounds[0], maxvalue=self.I_components_bounds[1], parent=self.root)
-        if value is not None:
-            self.I[0][1] = value
-        self.I[1][0] = self.I[0][1]
+        self._change_inertia_parameters()
 
     def change_quadruped_Ixz_inertia(self, event=None):
-        value = sd.askfloat("Change Ixz", "Enter the quadruped robot Ixz (=Izx) inertia (kg*m^2):", initialvalue=self.I[0][2], minvalue=self.I_components_bounds[0], maxvalue=self.I_components_bounds[1], parent=self.root)
-        if value is not None:
-            self.I[0][2] = value
-        self.I[2][0] = self.I[0][2]
+        self._change_inertia_parameters()
 
     def change_quadruped_Iyz_inertia(self, event=None):
-        value = sd.askfloat("Change Iyz", "Enter the quadruped robot Iyz (=Izy) inertia (kg*m^2):", initialvalue=self.I[1][2], minvalue=self.I_components_bounds[0], maxvalue=self.I_components_bounds[1], parent=self.root)
-        if value is not None:
-            self.I[1][2] = value
-        self.I[2][1] = self.I[1][2]
+        self._change_inertia_parameters()
+
+    def _change_body_geometry(self, event=None):
+        values = self.ask_fields(
+            "Body dimensions",
+            "Set all body dimensions at once:",
+            [
+                number("length_x", "Body length x (m)", self.body_length_x, self.feet_x_dist, None),
+                number("length_y", "Body length y (m)", self.body_length_y, self.feet_y_dist, None),
+                number("length_z", "Body length z (m)", self.body_length_z, 0.0, None),
+            ],
+        )
+        if values is None:
+            return
+        self.body_length_x = values["length_x"]
+        self.body_length_y = values["length_y"]
+        self.body_length_z = values["length_z"]
+        self.calculate_draw_new_quadruped_model()
 
     def change_body_length_x(self, event=None):
-        value = sd.askfloat("Change body length x", "Enter the body length x (m):", initialvalue=self.body_length_x, minvalue=self.feet_x_dist, maxvalue=np.inf, parent=self.root)
-        if value is not None:
-            self.body_length_x = value
-        self.calculate_draw_new_quadruped_model()
+        self._change_body_geometry()
 
     def change_body_length_y(self, event=None):
-        value = sd.askfloat("Change body length y", "Enter the body length y (m):", initialvalue=self.body_length_y, minvalue=self.feet_y_dist, maxvalue=np.inf, parent=self.root)
-        if value is not None:
-            self.body_length_y = value
-        self.calculate_draw_new_quadruped_model()
+        self._change_body_geometry()
 
     def change_body_length_z(self, event=None):
-        value = sd.askfloat("Change body length z", "Enter the body length z (m):", initialvalue=self.body_length_z, minvalue=0.0, maxvalue=np.inf, parent=self.root)
-        if value is not None:
-            self.body_length_z = value
-        self.calculate_draw_new_quadruped_model()
+        self._change_body_geometry()
 
     def adjust_quadruped_inertia(self, event=None):
         if ms.askyesno("Adjust quadruped inertia", "Adjust the inertia tensor I based on the mass and the rectangular body shape?"):
@@ -637,42 +699,65 @@ class QuadrupedRobotApi:
             self.I[1][1] = self.mass * (self.body_length_x**2 + self.body_length_z**2) / 12
             self.I[2][2] = self.mass * (self.body_length_x**2 + self.body_length_y**2) / 12
 
-    def change_left_fore_foot_position(self, event=None):
-        for coordinate, name in enumerate(["x", "y", "z"]):
-            value = sd.askfloat("Change left fore foot position", f"Enter the left fore foot {name} position (m):", initialvalue=self.feet_pos[0][coordinate], minvalue=self.feet_pos_bounds[0], maxvalue=self.feet_pos_bounds[1], parent=self.root)
-            if value is not None:
-                self.feet_pos[0][coordinate] = value
+    def _change_feet_geometry(self, event=None):
+        values = self.ask_fields(
+            "Feet and legs geometry",
+            "Set the left fore foot position, feet height and foot distances at once:",
+            [
+                number("lf_x", "Left fore foot x (m)", self.feet_pos[0][0], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
+                number("lf_y", "Left fore foot y (m)", self.feet_pos[0][1], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
+                number("lf_z", "Left fore foot z (m)", self.feet_pos[0][2], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
+                number("feet_height", "Feet height (m)", self.feet_height, self.feet_height_bounds[0], self.feet_height_bounds[1]),
+                number("feet_x_dist", "Left fore to left hind distance (m)", self.feet_x_dist, self.feet_x_dist_bounds[0], self.feet_x_dist_bounds[1]),
+                number("feet_y_dist", "Left fore to right fore distance (m)", self.feet_y_dist, self.feet_y_dist_bounds[0], self.feet_y_dist_bounds[1]),
+            ],
+        )
+        if values is None:
+            return
+        self.feet_pos[0] = [values["lf_x"], values["lf_y"], values["lf_z"]]
+        self.feet_height = values["feet_height"]
+        self.feet_x_dist = values["feet_x_dist"]
+        self.feet_y_dist = values["feet_y_dist"]
+        self.body_length_x = max(self.body_length_x, self.feet_x_dist)
+        self.body_length_y = max(self.body_length_y, self.feet_y_dist)
         self.calculate_draw_new_quadruped_model()
+
+    def change_left_fore_foot_position(self, event=None):
+        self._change_feet_geometry()
 
     def change_feet_height(self, event=None):
-        value = sd.askfloat("Change feet height", "Enter the feet height (m):", initialvalue=self.feet_height, minvalue=self.feet_height_bounds[0], maxvalue=self.feet_height_bounds[1], parent=self.root)
-        if value is not None:
-            self.feet_height = value
-        self.calculate_draw_new_quadruped_model()
+        self._change_feet_geometry()
 
     def change_dist_from_left_hind_foot(self, event=None):
-        value = sd.askfloat("Change distance from left hind foot", "Enter the distance from left fore foot to left hind foot (m):", initialvalue=self.feet_x_dist, minvalue=self.feet_x_dist_bounds[0], maxvalue=self.feet_x_dist_bounds[1], parent=self.root)
-        if value is not None:
-            self.feet_x_dist = value
-            if self.feet_x_dist > self.body_length_x:
-                self.body_length_x = self.feet_x_dist
-        self.calculate_draw_new_quadruped_model()
+        self._change_feet_geometry()
 
     def change_dist_from_right_fore_foot(self, event=None):
-        value = sd.askfloat("Change distance from right fore foot", "Enter the distance from left fore foot to right fore foot (m):", initialvalue=self.feet_y_dist, minvalue=self.feet_y_dist_bounds[0], maxvalue=self.feet_y_dist_bounds[1], parent=self.root)
-        if value is not None:
-            self.feet_y_dist = value
-            if self.feet_y_dist > self.body_length_y:
-                self.body_length_y = self.feet_y_dist
-        self.calculate_draw_new_quadruped_model()
+        self._change_feet_geometry()
 
     def change_feet_legs_bounds(self, event=None):
+        fields = []
         for foot in range(self.feet_number):
-            for coordinate, name in enumerate(["x", "y", "z"]):
+            for coordinate, axis in enumerate(["x", "y", "z"]):
                 for bound_index, bound_name in enumerate(["lower", "upper"]):
-                    value = sd.askfloat("Change feet/legs bounds", f"Foot {foot + 1}, {name} axis, {bound_name} bound (m):", initialvalue=self.legs_bounds[foot][coordinate][bound_index], parent=self.root)
-                    if value is not None:
-                        self.legs_bounds[foot][coordinate][bound_index] = value
+                    name = f"foot{foot}_{axis}_{bound_name}"
+                    fields.append(number(name, f"Foot {foot + 1} {axis} {bound_name} bound (m)", self.legs_bounds[foot][coordinate][bound_index]))
+
+        def validate_bounds(values):
+            for foot in range(self.feet_number):
+                for axis in ["x", "y", "z"]:
+                    lower = values[f"foot{foot}_{axis}_lower"]
+                    upper = values[f"foot{foot}_{axis}_upper"]
+                    if lower > upper:
+                        return f"Foot {foot + 1} {axis}: lower bound must not exceed upper bound."
+            return None
+
+        values = self.ask_fields("Feet and legs bounds", "Set all 24 bounds at once:", fields, validate_bounds)
+        if values is None:
+            return
+        for foot in range(self.feet_number):
+            for coordinate, axis in enumerate(["x", "y", "z"]):
+                for bound_index, bound_name in enumerate(["lower", "upper"]):
+                    self.legs_bounds[foot][coordinate][bound_index] = values[f"foot{foot}_{axis}_{bound_name}"]
 
     def calculate_draw_new_quadruped_model(self, event=None):
         for foot in range(self.feet_number):
@@ -729,53 +814,100 @@ class QuadrupedRobotApi:
             self.body_length_z = self.default_body_length_z
             self.calculate_draw_new_quadruped_model()
 
-    def change_simulation_total_time(self, event=None):
-        self.total_time = self.alternate_matrix_elements(self.total_time_values, self.total_time)
-        while int(self.total_time / self.cycles_period) * self.cycles_period != self.total_time:
-            self.total_time = self.alternate_matrix_elements(self.total_time_values, self.total_time)
+    def _change_simulation_timing(self, event=None):
+        values = self.ask_fields(
+            "Simulation timing",
+            "Set all timing values at once; each period must divide the next one:",
+            [
+                choice("total_time", "Total time (sec)", self.total_time_values, self.total_time),
+                choice("cycles_period", "Cycles period (sec)", self.cycles_period_values, self.cycles_period),
+                choice("gaits_period", "Gaits period (sec)", self.gaits_period_values, self.gaits_period),
+                choice("dt", "Time step dt (sec)", self.dt_values, self.dt),
+            ],
+            self._validate_timing,
+        )
+        if values is None:
+            return
+        self.total_time = values["total_time"]
+        self.cycles_period = values["cycles_period"]
+        self.gaits_period = values["gaits_period"]
+        self.dt = values["dt"]
         self.change_total_time_button.configure(text=self.total_time)
+        self.change_cycles_period_button.configure(text=self.cycles_period)
+        self.change_gaits_period_button.configure(text=self.gaits_period)
+        self.change_dt_button.configure(text=self.dt)
         self.calculate_cycles_number()
         self.calculate_gaits_number()
+        self.current_total_time = self.total_time
+        self.current_cycles_period = self.cycles_period
+        self.current_gaits_period = self.gaits_period
+        self.current_total_time_label.configure(text=f"Total time (sec): {self.current_total_time}")
+        self.current_cycles_period_label.configure(text=f"Cycles period (sec): {self.current_cycles_period}")
+        self.current_gaits_period_label.configure(text=f"Gaits period (sec): {self.current_gaits_period}")
+        self.make_gaits_sequence_grid()
+
+    def _validate_timing(self, values):
+        total_time = float(values["total_time"])
+        cycles_period = float(values["cycles_period"])
+        gaits_period = float(values["gaits_period"])
+        dt = float(values["dt"])
+        cycles_ratio = total_time / cycles_period
+        gaits_ratio = cycles_period / gaits_period
+        steps_ratio = gaits_period / dt
+        if not np.isclose(cycles_ratio, round(cycles_ratio)):
+            return "Total time must be an integer multiple of the cycles period."
+        if not np.isclose(gaits_ratio, round(gaits_ratio)):
+            return "Cycles period must be an integer multiple of the gaits period."
+        if not np.isclose(steps_ratio, round(steps_ratio)):
+            return "Gaits period must be an integer multiple of the time step."
+        return None
+
+    def change_simulation_total_time(self, event=None):
+        self._change_simulation_timing()
 
     def change_simulation_cycles_period(self, event=None):
-        self.cycles_period = self.alternate_matrix_elements(self.cycles_period_values, self.cycles_period)
-        while int(self.total_time / self.cycles_period) * self.cycles_period != self.total_time or self.cycles_period < self.gaits_period:
-            self.cycles_period = self.alternate_matrix_elements(self.cycles_period_values, self.cycles_period)
-        self.change_cycles_period_button.configure(text=self.cycles_period)
-        self.calculate_cycles_number()
-        self.calculate_gaits_number()
+        self._change_simulation_timing()
 
     def calculate_cycles_number(self, event=None):
         self.cycles_number = int(self.total_time / self.cycles_period)
         self.cycles_number_indicator.configure(text=self.cycles_number)
 
     def change_simulation_gaits_period(self, event=None):
-        self.gaits_period = self.alternate_matrix_elements(self.gaits_period_values, self.gaits_period)
-        while int(self.total_time / self.gaits_period) * self.gaits_period != self.total_time or int(self.cycles_period / self.gaits_period) * self.gaits_period != self.cycles_period:
-            self.gaits_period = self.alternate_matrix_elements(self.gaits_period_values, self.gaits_period)
-        self.change_gaits_period_button.configure(text=self.gaits_period)
-        self.calculate_cycles_number()
-        self.calculate_gaits_number()
+        self._change_simulation_timing()
 
     def calculate_gaits_number(self, event=None):
         self.gaits_number = int(self.total_time / self.gaits_period)
         self.gaits_number_indicator.configure(text=self.gaits_number)
 
     def change_simulation_dt(self, event=None):
-        self.dt = self.alternate_matrix_elements(self.dt_values, self.dt)
-        self.change_dt_button.configure(text=self.dt)
+        self._change_simulation_timing()
+
+    def _change_state_parameters(self, state_name):
+        com_position = getattr(self, f"{state_name}_com_position")
+        body_orientation = getattr(self, f"{state_name}_body_orientation")
+        label = "initial" if state_name == "initial" else "final"
+        values = self.ask_fields(
+            f"Change {label} state",
+            f"Set the center of mass position and body orientation at once:",
+            [
+                number("pos_x", f"Center of mass {label} x (m)", com_position[0], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
+                number("pos_y", f"Center of mass {label} y (m)", com_position[1], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
+                number("pos_z", f"Center of mass {label} z (m)", com_position[2], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
+                number("orient_z", f"Body {label} z rotation (degrees)", body_orientation[0], -180, 180),
+                number("orient_y", f"Body {label} y rotation (degrees)", body_orientation[1], -180, 180),
+                number("orient_x", f"Body {label} x rotation (degrees)", body_orientation[2], -180, 180),
+            ],
+        )
+        if values is None:
+            return
+        setattr(self, f"{state_name}_com_position", np.array([values["pos_x"], values["pos_y"], values["pos_z"]]))
+        setattr(self, f"{state_name}_body_orientation", np.array([values["orient_z"], values["orient_y"], values["orient_x"]]))
 
     def change_quadruped_initial_position(self, event=None):
-        for coordinate, name in enumerate(["x", "y", "z"]):
-            value = sd.askfloat("Change c.o.m. initial position", f"Enter the center of mass initial {name} position (m):", initialvalue=self.initial_com_position[coordinate], minvalue=self.feet_pos_bounds[0], maxvalue=self.feet_pos_bounds[1], parent=self.root)
-            if value is not None:
-                self.initial_com_position[coordinate] = value
+        self._change_state_parameters("initial")
 
     def change_quadruped_initial_orientation(self, event=None):
-        for index, name in enumerate(["z", "y", "x"]):
-            value = sd.askfloat("Change initial body orientation", f"Enter the initial body {name} rotation (degrees):", initialvalue=self.initial_body_orientation[index], minvalue=-180, maxvalue=180, parent=self.root)
-            if value is not None:
-                self.initial_body_orientation[index] = value
+        self._change_state_parameters("initial")
 
     def visualize_quadruped_initial_state(self, event=None):
         self.x_transfer_quadruped_com = self.initial_com_position[0] - self.center_of_mass[0]
@@ -785,16 +917,10 @@ class QuadrupedRobotApi:
         self.apply_workspace_transformation()
 
     def change_quadruped_final_position(self, event=None):
-        for coordinate, name in enumerate(["x", "y", "z"]):
-            value = sd.askfloat("Change c.o.m. final position", f"Enter the center of mass final {name} position (m):", initialvalue=self.final_com_position[coordinate], minvalue=self.feet_pos_bounds[0], maxvalue=self.feet_pos_bounds[1], parent=self.root)
-            if value is not None:
-                self.final_com_position[coordinate] = value
+        self._change_state_parameters("final")
 
     def change_quadruped_final_orientation(self, event=None):
-        for index, name in enumerate(["z", "y", "x"]):
-            value = sd.askfloat("Change final body orientation", f"Enter the final body {name} rotation (degrees):", initialvalue=self.final_body_orientation[index], minvalue=-180, maxvalue=180, parent=self.root)
-            if value is not None:
-                self.final_body_orientation[index] = value
+        self._change_state_parameters("final")
 
     def visualize_quadruped_final_state(self, event=None):
         self.x_transfer_quadruped_com = self.final_com_position[0] - self.center_of_mass[0]
@@ -829,24 +955,43 @@ class QuadrupedRobotApi:
                     cycle_gaits.append(button)
                 self.gaits_sequence.append(cycle_gaits)
 
-    def change_chosen_cycle_tens(self, event=None):
-        self.chosen_cycle_units = 0
-        self.chosen_cycle_tens = self.alternate_matrix_elements(list(range(0, 10)), self.chosen_cycle_tens)
-        while 10 * self.chosen_cycle_tens + self.chosen_cycle_units > int(self.current_total_time / self.current_cycles_period):
-            self.chosen_cycle_tens = self.alternate_matrix_elements(list(range(0, 10)), self.chosen_cycle_tens)
-        if self.chosen_cycle_tens == 0:
-            self.chosen_cycle_units = 1
-        self.change_chosen_cycle_units_button.configure(text=self.chosen_cycle_units)
+    def _change_chosen_cycle(self, event=None):
+        max_cycle = int(self.current_total_time / self.current_cycles_period)
+        current_cycle = max(1, 10 * self.chosen_cycle_tens + self.chosen_cycle_units)
+
+        def validate(values):
+            cycle = 10 * int(values["tens"]) + int(values["units"])
+            if not 1 <= cycle <= max_cycle:
+                return f"Choose a cycle from 1 to {max_cycle}."
+            return None
+
+        values = self.ask_fields(
+            "Choose cycle",
+            f"Choose a cycle from 1 to {max_cycle} using tens and units:",
+            [
+                choice("tens", "Cycle tens", list(range(10)), current_cycle // 10),
+                choice("units", "Cycle units", list(range(10)), current_cycle % 10),
+            ],
+            validate,
+        )
+        if values is None:
+            return
+        self.chosen_cycle_tens = int(values["tens"])
+        self.chosen_cycle_units = int(values["units"])
         self.change_chosen_cycle_tens_button.configure(text=self.chosen_cycle_tens)
+        self.change_chosen_cycle_units_button.configure(text=self.chosen_cycle_units)
+
+    def change_chosen_cycle_tens(self, event=None):
+        self._change_chosen_cycle()
 
     def change_chosen_cycle_units(self, event=None):
-        self.chosen_cycle_units = self.alternate_matrix_elements(list(range(0, 10)), self.chosen_cycle_units)
-        while 10 * self.chosen_cycle_tens + self.chosen_cycle_units > int(self.current_total_time / self.current_cycles_period) or (self.chosen_cycle_tens == 0 and self.chosen_cycle_units == 0):
-            self.chosen_cycle_units = self.alternate_matrix_elements(list(range(0, 10)), self.chosen_cycle_units)
-        self.change_chosen_cycle_units_button.configure(text=self.chosen_cycle_units)
+        self._change_chosen_cycle()
 
     def change_chosen_move_type(self, event=None):
-        self.chosen_move_type = self.alternate_matrix_elements(self.move_types_list, self.chosen_move_type)
+        values = self.ask_fields("Move type", "Choose the move type:", [choice("move_type", "Move type", self.move_types_list, self.chosen_move_type)])
+        if values is None:
+            return
+        self.chosen_move_type = values["move_type"]
         self.change_chosen_move_type_button.configure(text=self.chosen_move_type)
 
     def apply_move_type_to_cycle(self, event=None):
@@ -870,9 +1015,6 @@ class QuadrupedRobotApi:
             self.change_chosen_cycle_tens_button.configure(text=self.chosen_cycle_tens)
             self.change_chosen_cycle_units_button.configure(text=self.chosen_cycle_units)
             self.apply_move_type_to_cycle()
-
-    def alternate_matrix_elements(self, matrix, index_element):
-        return (matrix[1:] + [matrix[0]])[matrix.index(index_element)]
 
     def _world_foot_positions(self, com_position, body_orientation):
         R = ZYX_to_R(body_orientation[0], body_orientation[1], body_orientation[2])

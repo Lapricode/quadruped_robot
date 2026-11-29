@@ -90,7 +90,7 @@ class TrajectoryOptimization:
         self.leg_bounds_offset = self.tilt_offset + self.tilt_dim
         self.swing_offset = self.leg_bounds_offset + self.K * self.feet_state_dim
         self.ineq_dim = self.swing_offset + self.swing_dim
-        self.m = self.eq_dim + self.ineq_dim
+        self.m = self.ineq_dim
 
         self.friction_jac = np.array([
             [1.0, 0.0, -settings.mu],
@@ -165,8 +165,9 @@ class TrajectoryOptimization:
         if self.tilt_enabled:
             for k in range(self.K):
                 pattern[self.tilt_offset + k, k * self.N + self.body_com_dim : k * self.N + self.body_com_dim + 4] = True
-        for counter, (foot, index) in enumerate(self.swing_contacts):
-            pattern[self.swing_offset + counter, index * self.N + self.body_state_dim + 3 * foot + 2] = True
+        if self.swing_dim:
+            for counter, (foot, index) in enumerate(self.swing_contacts[: self.swing_dim]):
+                pattern[self.swing_offset + counter, index * self.N + self.body_state_dim + 3 * foot + 2] = True
         self.jac_rows, self.jac_cols = np.nonzero(pattern)
         self.jac_keys = self.jac_rows * self.x_dim + self.jac_cols
         self.jacobian_values = np.zeros(len(self.jac_rows))
@@ -212,11 +213,11 @@ class TrajectoryOptimization:
         ])
         self.idx_tilt = np.array([
             self.jacobian_index(self.tilt_offset + k, k * self.N + self.body_com_dim + np.arange(4)) for k in range(self.K)
-        ])
+        ]) if self.tilt_enabled else np.empty((0, 4), dtype=int)
         self.idx_swing = self.jacobian_index(
             self.swing_offset + np.arange(self.swing_dim),
-            self.swing_indices,
-        )
+            self.swing_indices[: self.swing_dim],
+        ) if self.swing_dim else np.empty((0,), dtype=int)
         self.idx_leg_length = self._build_leg_length_indices()
         self.jacobian_values[self.idx_fix_current] = np.broadcast_to(-np.eye(2), self.idx_fix_current.shape)
         self.jacobian_values[self.idx_fix_next] = np.broadcast_to(np.eye(2), self.idx_fix_next.shape)
@@ -251,7 +252,10 @@ class TrajectoryOptimization:
         row_array = np.asarray(rows)
         col_array = np.asarray(cols)
         keys = (row_array * self.x_dim + col_array).ravel().astype(int)
-        return np.searchsorted(self.jac_keys, keys).reshape(np.broadcast(row_array, col_array).shape)
+        positions = np.searchsorted(self.jac_keys, keys)
+        if keys.size and (np.any(positions >= self.jac_keys.size) or not np.array_equal(self.jac_keys[positions], keys)):
+            raise ValueError("Jacobian index not found in sparsity pattern")
+        return positions.reshape(np.broadcast(row_array, col_array).shape)
 
     def objective(self, x):
         return 0.0
@@ -410,8 +414,9 @@ class TrajectoryOptimization:
                 lower[start : start + 3] = bounds[foot, :, 0]
                 upper[start : start + 3] = bounds[foot, :, 1]
         if self.swing_dim:
-            lower[self.swing_offset :] = self.settings.swing_clearance
-            upper[self.swing_offset :] = np.inf
+            swing_slice = slice(self.swing_offset, self.swing_offset + self.swing_dim)
+            lower[swing_slice] = self.settings.swing_clearance
+            upper[swing_slice] = np.inf
         return lower, upper
 
     def initial_guess(self):

@@ -88,3 +88,34 @@ def test_constraint_and_variable_bounds_shapes():
     assert np.allclose(upper[: problem.N], problem.x0)
     assert np.all(cl[problem.friction_offset : problem.friction_offset + problem.friction_dim] == -np.inf)
     assert np.allclose(cl[problem.leg_length_offset : problem.leg_length_offset + problem.leg_length_dim], 0.0)
+
+
+@pytest.mark.parametrize("leg_length_mode", ["off", "fixed", "equal"])
+@pytest.mark.parametrize("integration_method", INTEGRATION_METHODS)
+def test_disabled_tilt_and_swing_constraints_have_no_phantom_rows(leg_length_mode, integration_method):
+    problem = make_problem(leg_length_mode, integration_method, max_body_tilt=None, swing_clearance=0.0)
+    assert len(problem.swing_contacts) > 0
+    assert problem.tilt_dim == 0
+    assert problem.swing_dim == 0
+    assert problem.idx_tilt.shape == (0, 4)
+    assert problem.idx_swing.shape == (0,)
+    assert problem.m == problem.ineq_dim == problem.swing_offset
+    assert problem.leg_bounds_offset + problem.K * problem.feet_state_dim == problem.swing_offset
+
+    x = problem.initial_guess()
+    c = problem.constraints(x)
+    values = problem.jacobian(x)
+    jacobian = np.zeros((problem.m, problem.x_dim))
+    jacobian[problem.jac_rows, problem.jac_cols] = values
+    assert c.shape == (problem.m,)
+    assert np.all(np.isfinite(values))
+    assert np.all(np.isfinite(jacobian))
+    lower, upper = problem.constraint_bounds()
+    assert lower.shape == (problem.m,)
+    assert upper.shape == (problem.m,)
+
+
+def test_missing_jacobian_pattern_key_is_rejected():
+    problem = make_problem("off", "Euler", max_body_tilt=None, swing_clearance=0.0)
+    with pytest.raises(ValueError, match="Jacobian index not found in sparsity pattern"):
+        problem.jacobian_index(np.array([problem.m]), np.array([0]))

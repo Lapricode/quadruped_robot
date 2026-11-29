@@ -11,8 +11,9 @@ Python tkinter API to control the movement of a quadruped robot
 - `dynamics.py` - quadruped dynamics plus Euler, semi-implicit Euler and Runge-Kutta 4 integration with analytic Jacobians.
 - `optimization.py` - trajectory optimization constraints, sparse Jacobian and lazy `cyipopt` solver setup.
 - `gui.py` - GUI construction, callbacks, drawing and optimization dispatch.
+- `dialogs.py` - scrollable grouped input dialogs used by all GUI parameter buttons.
 - `widgets.py` - reusable Tkinter canvas widget classes.
-- `tests/` - finite-difference checks for integrator and constraint Jacobians.
+- `tests/` - finite-difference checks for integrator and constraint Jacobians plus disabled-constraint regression tests.
 
 ## Features
 
@@ -21,6 +22,7 @@ Python tkinter API to control the movement of a quadruped robot
   - `fixed` keeps every leg at the configured length.
   - `equal` keeps all four leg lengths equal without prescribing the length.
 - Configure friction coefficient `mu`, maximum body tilt and swing-foot clearance from the GUI.
+- Every GUI parameter button opens one grouped dialog; related fields are set together and validated before being applied.
 - All added constraints use analytic Jacobians and are checked against finite differences in `tests/`.
 - `cyipopt` is imported only when solving, so importing or testing the rest of the project does not require it.
 
