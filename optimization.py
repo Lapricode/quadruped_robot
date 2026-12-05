@@ -5,7 +5,8 @@ import numpy as np
 from dynamics import INTEGRATION_METHODS
 from math_utils import L_matrix, dRTt_dq, dRt_dq, q_to_R
 
-LEG_LENGTH_MODES = ["off", "fixed", "equal"]
+LEG_LENGTH_MODES = ["off", "fixed", "equal", "soft"]
+WAYPOINT_MODES = ["hard", "soft"]
 
 
 @dataclass
@@ -18,10 +19,49 @@ class ConstraintSettings:
     swing_clearance: float = 0.0
     leg_bounds: np.ndarray = field(default_factory=lambda: np.zeros((4, 3, 2)))
     max_force: float = 1000.0
+    leg_length_weight: float = 100.0
+    fix_final_position: bool = True
+    fix_final_orientation: bool = True
+    fix_final_linear_velocity: bool = True
+    fix_final_angular_velocity: bool = False
+    fix_final_feet: bool = True
+
+
+@dataclass
+class ObjectiveSettings:
+    control_effort: float = 1e-4
+    control_rate: float = 1e-3
+    body_motion: float = 1e-2
+    nominal_height: float = 0.0
+    foot_clearance: float = 0.0
+    upright: float = 0.0
+    waypoint: float = 1.0
+
+
+@dataclass
+class Waypoint:
+    knot: int
+    position: np.ndarray | None = None
+    orientation: np.ndarray | None = None
+    linear_velocity: np.ndarray | None = None
+    angular_velocity: np.ndarray | None = None
+    feet: np.ndarray | None = None
+    mode: str = "hard"
+    weight: float = 100.0
+    label: str = ""
+
+
+def _as_vector(value, size, name):
+    if value is None:
+        return None
+    array = np.asarray(value, dtype=float).reshape(-1)
+    if array.size != size:
+        raise ValueError(f"{name} must have {size} elements")
+    return array
 
 
 class TrajectoryOptimization:
-    def __init__(self, model, x0, x_target, K, dt, feet_phases, settings, integration_method="Euler"):
+    def __init__(self, model, x0, x_target, K, dt, feet_phases, settings, integration_method="Euler", objective_settings=None, waypoints=None):
         if integration_method not in INTEGRATION_METHODS:
             raise ValueError(f"Unknown integration method: {integration_method}")
         if settings.leg_length_mode not in LEG_LENGTH_MODES:
@@ -37,6 +77,7 @@ class TrajectoryOptimization:
         self.dt = float(dt)
         self.feet_phases = np.asarray(feet_phases, dtype=bool)
         self.settings = settings
+        self.objective_settings = objective_settings or ObjectiveSettings()
         self.feet_number = self.feet_phases.shape[0]
         self.body_state_dim = model.body_state_dim
         self.body_com_dim = model.body_com_dim
@@ -47,6 +88,10 @@ class TrajectoryOptimization:
         self.eye_body_state = np.eye(self.body_state_dim)
         self.eye_body_state_N = np.eye(self.body_state_dim, self.N)
         self.control_offset = self.K * self.N
+
+        self.waypoints = self._normalize_waypoints(waypoints or [])
+        self.hard_waypoints = [waypoint for waypoint in self.waypoints if waypoint.mode == "hard"]
+        self.soft_waypoints = [waypoint for waypoint in self.waypoints if waypoint.mode == "soft"]
 
         self.fix_feet_pairs = [
             (foot, index)
@@ -71,7 +116,9 @@ class TrajectoryOptimization:
         self.tilt_enabled = settings.max_body_tilt is not None and settings.max_body_tilt < 90.0
         self.tilt_dim = self.K if self.tilt_enabled else 0
         self.tilt_minimum = np.cos(np.deg2rad(settings.max_body_tilt)) if self.tilt_enabled else 0.0
-        self.swing_dim = len(self.swing_contacts) if settings.swing_clearance > 0.0 else 0
+        # swing clearance is handled as a soft objective by default; hard mode is used when weight is non-positive but clearance requested
+        self.swing_hard = settings.swing_clearance > 0.0 and self.objective_settings.foot_clearance <= 0.0
+        self.swing_dim = len(self.swing_contacts) if self.swing_hard else 0
         self.leg_length_mode = settings.leg_length_mode
         if self.leg_length_mode == "fixed":
             self.leg_length_dim = self.K * self.feet_number
@@ -114,7 +161,37 @@ class TrajectoryOptimization:
             [index * self.N + self.body_state_dim + 3 * foot + 2 for foot, index in self.swing_contacts],
             dtype=int,
         )
+        self.nominal_height = self.x0[2] if self.x0.size > 2 else 0.0
         self.build_jacobian_structure()
+
+    def _normalize_waypoints(self, waypoints):
+        normalized = []
+        for waypoint in waypoints:
+            if not isinstance(waypoint, Waypoint):
+                waypoint = Waypoint(**waypoint)
+            knot = int(waypoint.knot)
+            if knot < 0 or knot >= self.K:
+                raise ValueError(f"Waypoint knot {knot} is outside [0, {self.K - 1}]")
+            if waypoint.mode not in WAYPOINT_MODES:
+                raise ValueError(f"Unknown waypoint mode: {waypoint.mode}")
+            orientation = _as_vector(waypoint.orientation, 4, "orientation")
+            if orientation is not None:
+                norm = np.linalg.norm(orientation)
+                if norm < 1e-12:
+                    raise ValueError("Waypoint orientation quaternion must be non-zero")
+                orientation = orientation / norm
+            normalized.append(Waypoint(
+                knot=knot,
+                position=_as_vector(waypoint.position, 3, "position"),
+                orientation=orientation,
+                linear_velocity=_as_vector(waypoint.linear_velocity, 3, "linear_velocity"),
+                angular_velocity=_as_vector(waypoint.angular_velocity, 3, "angular_velocity"),
+                feet=_as_vector(waypoint.feet, self.feet_state_dim, "feet"),
+                mode=waypoint.mode,
+                weight=float(waypoint.weight),
+                label=waypoint.label,
+            ))
+        return normalized
 
     def build_jacobian_structure(self):
         pattern = np.zeros((self.m, self.x_dim), dtype=bool)
@@ -246,6 +323,8 @@ class TrajectoryOptimization:
                 ]
                 idx_foot_reference = self.jacobian_index(rows[:, None], np.arange(k * self.N + self.body_state_dim, k * self.N + self.body_state_dim + 3)[None, :])
                 indices.append((idx_com, idx_quat, idx_foot, idx_foot_reference))
+            else:
+                indices.append(None)
         return indices
 
     def jacobian_index(self, rows, cols):
@@ -257,11 +336,130 @@ class TrajectoryOptimization:
             raise ValueError("Jacobian index not found in sparsity pattern")
         return positions.reshape(np.broadcast(row_array, col_array).shape)
 
+    def _state(self, x, k):
+        return x[k * self.N : (k + 1) * self.N]
+
     def objective(self, x):
-        return 0.0
+        x = np.asarray(x).reshape(self.x_dim)
+        obj = 0.0
+        settings = self.objective_settings
+        states = x[: self.K * self.N].reshape(self.K, self.N)
+        controls = x[self.control_offset :].reshape(max(0, self.K - 1), self.M)
+        if settings.control_effort > 0.0 and controls.size:
+            obj += 0.5 * settings.control_effort * np.sum(controls ** 2) / controls.shape[0]
+        if settings.control_rate > 0.0 and controls.shape[0] > 1:
+            delta = controls[1:] - controls[:-1]
+            obj += 0.5 * settings.control_rate * np.sum(delta ** 2) / delta.shape[0]
+        if settings.body_motion > 0.0 and self.K > 1:
+            delta_com = states[1:, :3] - states[:-1, :3]
+            delta_v = states[1:, 3:6] - states[:-1, 3:6]
+            delta_omega = states[1:, 10:13] - states[:-1, 10:13]
+            obj += 0.5 * settings.body_motion * (np.sum(delta_com ** 2) + 0.2 * np.sum(delta_v ** 2) + 0.05 * np.sum(delta_omega ** 2)) / (self.K - 1)
+        if settings.nominal_height > 0.0:
+            obj += 0.5 * settings.nominal_height * np.sum((states[:, 2] - self.nominal_height) ** 2) / self.K
+        if settings.upright > 0.0:
+            for k in range(self.K):
+                q = states[k, self.body_com_dim : self.body_com_dim + 4]
+                R = q_to_R(q)
+                obj += 0.5 * settings.upright * (R[2, 2] - 1.0) ** 2 / self.K
+        if settings.foot_clearance > 0.0 and self.settings.swing_clearance > 0.0 and self.swing_contacts:
+            for foot, index in self.swing_contacts:
+                z = states[index, self.body_state_dim + 3 * foot + 2]
+                deficit = self.settings.swing_clearance - z
+                if deficit > 0.0:
+                    obj += 0.5 * settings.foot_clearance * deficit ** 2 / len(self.swing_contacts)
+        if self.leg_length_mode == "soft" and self.settings.leg_length_weight > 0.0:
+            _, _, _, _, difference = self._leg_data(states)
+            squared = np.einsum("kli,kli->kl", difference, difference) - self.settings.leg_length ** 2
+            obj += 0.5 * self.settings.leg_length_weight * np.sum(squared ** 2) / (self.K * self.feet_number)
+        for waypoint in self.soft_waypoints:
+            state = states[waypoint.knot]
+            weight = settings.waypoint * waypoint.weight
+            if waypoint.position is not None:
+                obj += 0.5 * weight * np.sum((state[:3] - waypoint.position) ** 2)
+            if waypoint.linear_velocity is not None:
+                obj += 0.5 * weight * 0.2 * np.sum((state[3:6] - waypoint.linear_velocity) ** 2)
+            if waypoint.orientation is not None:
+                q = state[self.body_com_dim : self.body_com_dim + 4]
+                dot = float(np.dot(q, waypoint.orientation))
+                obj += 0.5 * weight * (1.0 - dot * dot)
+            if waypoint.angular_velocity is not None:
+                obj += 0.5 * weight * 0.05 * np.sum((state[10:13] - waypoint.angular_velocity) ** 2)
+            if waypoint.feet is not None:
+                obj += 0.5 * weight * np.sum((state[self.body_state_dim : self.N] - waypoint.feet) ** 2)
+        return obj
 
     def gradient(self, x):
-        return np.zeros(self.x_dim)
+        x = np.asarray(x).reshape(self.x_dim)
+        grad = np.zeros(self.x_dim)
+        settings = self.objective_settings
+        states = x[: self.K * self.N].reshape(self.K, self.N)
+        controls = x[self.control_offset :].reshape(max(0, self.K - 1), self.M)
+        if settings.control_effort > 0.0 and controls.size:
+            grad[self.control_offset :] += settings.control_effort * controls.ravel() / controls.shape[0]
+        if settings.control_rate > 0.0 and controls.shape[0] > 1:
+            delta = controls[1:] - controls[:-1]
+            for k in range(delta.shape[0]):
+                start = self.control_offset + k * self.M
+                grad[start : start + self.M] -= settings.control_rate * delta[k] / delta.shape[0]
+                grad[start + self.M : start + 2 * self.M] += settings.control_rate * delta[k] / delta.shape[0]
+        if settings.body_motion > 0.0 and self.K > 1:
+            weight = settings.body_motion / (self.K - 1)
+            for k in range(self.K - 1):
+                delta_com = states[k + 1, :3] - states[k, :3]
+                delta_v = states[k + 1, 3:6] - states[k, 3:6]
+                delta_omega = states[k + 1, 10:13] - states[k, 10:13]
+                i0 = k * self.N
+                i1 = (k + 1) * self.N
+                grad[i0 : i0 + 3] -= weight * delta_com
+                grad[i1 : i1 + 3] += weight * delta_com
+                grad[i0 + 3 : i0 + 6] -= weight * 0.2 * delta_v
+                grad[i1 + 3 : i1 + 6] += weight * 0.2 * delta_v
+                grad[i0 + 10 : i0 + 13] -= weight * 0.05 * delta_omega
+                grad[i1 + 10 : i1 + 13] += weight * 0.05 * delta_omega
+        if settings.nominal_height > 0.0:
+            for k in range(self.K):
+                grad[k * self.N + 2] += settings.nominal_height * (states[k, 2] - self.nominal_height) / self.K
+        if settings.upright > 0.0:
+            for k in range(self.K):
+                q = states[k, self.body_com_dim : self.body_com_dim + 4]
+                R = q_to_R(q)
+                grad[k * self.N + self.body_com_dim : k * self.N + self.body_com_dim + 4] += settings.upright * (R[2, 2] - 1.0) * dRTt_dq(q, np.array([0.0, 0.0, 1.0]))[2] / self.K
+        if settings.foot_clearance > 0.0 and self.settings.swing_clearance > 0.0 and self.swing_contacts:
+            for foot, index in self.swing_contacts:
+                idx = index * self.N + self.body_state_dim + 3 * foot + 2
+                z = x[idx]
+                deficit = self.settings.swing_clearance - z
+                if deficit > 0.0:
+                    grad[idx] += -settings.foot_clearance * deficit / len(self.swing_contacts)
+        if self.leg_length_mode == "soft" and self.settings.leg_length_weight > 0.0:
+            _, _, _, _, difference = self._leg_data(states)
+            squared = np.einsum("kli,kli->kl", difference, difference) - self.settings.leg_length ** 2
+            for k in range(self.K):
+                q = states[k, self.body_com_dim : self.body_com_dim + 4]
+                for foot in range(self.feet_number):
+                    coeff = 2.0 * self.settings.leg_length_weight * squared[k, foot] / (self.K * self.feet_number)
+                    grad[k * self.N : k * self.N + 3] += coeff * difference[k, foot]
+                    grad[k * self.N + self.body_com_dim : k * self.N + self.body_com_dim + 4] += coeff * dRt_dq(q, self.settings.leg_top_points_reference[foot]).T @ difference[k, foot]
+                    foot_slice = slice(k * self.N + self.body_state_dim + 3 * foot, k * self.N + self.body_state_dim + 3 * (foot + 1))
+                    grad[foot_slice] += -coeff * difference[k, foot]
+        for waypoint in self.soft_waypoints:
+            start = waypoint.knot * self.N
+            state = states[waypoint.knot]
+            weight = settings.waypoint * waypoint.weight
+            if waypoint.position is not None:
+                grad[start : start + 3] += weight * (state[:3] - waypoint.position)
+            if waypoint.linear_velocity is not None:
+                grad[start + 3 : start + 6] += weight * 0.2 * (state[3:6] - waypoint.linear_velocity)
+            if waypoint.orientation is not None:
+                q = state[self.body_com_dim : self.body_com_dim + 4]
+                dot = float(np.dot(q, waypoint.orientation))
+                grad[start + self.body_com_dim : start + self.body_com_dim + 4] += -weight * dot * waypoint.orientation
+            if waypoint.angular_velocity is not None:
+                grad[start + 10 : start + 13] += weight * 0.05 * (state[10:13] - waypoint.angular_velocity)
+            if waypoint.feet is not None:
+                grad[start + self.body_state_dim : start + self.N] += weight * (state[self.body_state_dim : self.N] - waypoint.feet)
+        return grad
 
     def jacobianstructure(self):
         return self.jac_rows, self.jac_cols
@@ -376,16 +574,27 @@ class TrajectoryOptimization:
         upper = np.full(self.x_dim, np.inf)
         lower[: self.N] = self.x0
         upper[: self.N] = self.x0
-        final_indices = list(range(self.body_state_dim - 3)) + list(range(self.body_state_dim, self.N))
+        final_indices = []
+        if self.settings.fix_final_position:
+            final_indices += list(range(0, 3))
+        if self.settings.fix_final_linear_velocity:
+            final_indices += list(range(3, 6))
+        if self.settings.fix_final_orientation:
+            final_indices += list(range(6, 10))
+        if self.settings.fix_final_angular_velocity:
+            final_indices += list(range(10, 13))
+        if self.settings.fix_final_feet:
+            final_indices += list(range(self.body_state_dim, self.N))
         for index in final_indices:
             lower[(self.K - 1) * self.N + index] = self.x_target[index]
             upper[(self.K - 1) * self.N + index] = self.x_target[index]
         for foot in range(self.feet_number):
             for k in range(self.K):
                 lower[k * self.N + self.body_state_dim + 3 * foot + 2] = 0.0
-            for foot_index, index in enumerate(index for index in range(self.K) if self.feet_phases[foot, index]):
-                lower[index * self.N + self.body_state_dim + 3 * foot + 2] = 0.0
-                upper[index * self.N + self.body_state_dim + 3 * foot + 2] = 0.0
+            for index in range(self.K):
+                if self.feet_phases[foot, index]:
+                    lower[index * self.N + self.body_state_dim + 3 * foot + 2] = 0.0
+                    upper[index * self.N + self.body_state_dim + 3 * foot + 2] = 0.0
         for k in range(self.K - 1):
             start = self.control_offset + k * self.M
             lower[start : start + self.M] = -self.settings.max_force
@@ -398,7 +607,40 @@ class TrajectoryOptimization:
                     start = self.control_offset + index * self.M + 3 * foot
                     lower[start : start + 3] = 0.0
                     upper[start : start + 3] = 0.0
+        self._apply_hard_waypoints(lower, upper)
         return lower, upper
+
+    def _apply_hard_waypoints(self, lower, upper):
+        for waypoint in self.hard_waypoints:
+            start = waypoint.knot * self.N
+            if waypoint.position is not None:
+                lower[start : start + 3] = waypoint.position
+                upper[start : start + 3] = waypoint.position
+            if waypoint.linear_velocity is not None:
+                lower[start + 3 : start + 6] = waypoint.linear_velocity
+                upper[start + 3 : start + 6] = waypoint.linear_velocity
+            if waypoint.orientation is not None:
+                q_index = slice(start + self.body_com_dim, start + self.body_com_dim + 4)
+                # Choose sign to keep continuity with the current bounds/guess midpoint.
+                lo = lower[q_index]
+                hi = upper[q_index]
+                if np.all(np.isfinite(lo)) and np.all(np.isfinite(hi)):
+                    current = 0.5 * (lo + hi)
+                else:
+                    current = self.x0[self.body_com_dim : self.body_com_dim + 4]
+                if np.linalg.norm(current) < 1e-9:
+                    current = self.x0[self.body_com_dim : self.body_com_dim + 4]
+                target = waypoint.orientation.copy()
+                if np.dot(current, target) < 0.0:
+                    target = -target
+                lower[q_index] = target
+                upper[q_index] = target
+            if waypoint.angular_velocity is not None:
+                lower[start + 10 : start + 13] = waypoint.angular_velocity
+                upper[start + 10 : start + 13] = waypoint.angular_velocity
+            if waypoint.feet is not None:
+                lower[start + self.body_state_dim : start + self.N] = waypoint.feet
+                upper[start + self.body_state_dim : start + self.N] = waypoint.feet
 
     def constraint_bounds(self):
         lower = np.zeros(self.m)
@@ -423,28 +665,95 @@ class TrajectoryOptimization:
         guess = np.zeros(self.x_dim)
         q0 = self.x0[self.body_com_dim : self.body_com_dim + 4]
         q_target = self.x_target[self.body_com_dim : self.body_com_dim + 4]
-        difference = L_matrix(q0).T @ q_target
-        if difference[0] < 0.0:
-            difference = -difference
-        vector = difference[1:]
-        norm = np.linalg.norm(vector)
-        axis = vector / norm if norm > 1e-12 else np.zeros(3)
-        angle = 2.0 * np.arctan2(norm, difference[0]) if norm > 1e-12 else 0.0
+        anchors = [(0, self.x0), (self.K - 1, self.x_target)]
+        for waypoint in self.waypoints:
+            anchor = self.x0.copy()
+            if waypoint.position is not None:
+                anchor[:3] = waypoint.position
+            if waypoint.linear_velocity is not None:
+                anchor[3:6] = waypoint.linear_velocity
+            if waypoint.orientation is not None:
+                anchor[self.body_com_dim : self.body_com_dim + 4] = waypoint.orientation
+            if waypoint.angular_velocity is not None:
+                anchor[10:13] = waypoint.angular_velocity
+            if waypoint.feet is not None:
+                anchor[self.body_state_dim : self.N] = waypoint.feet
+            anchors.append((waypoint.knot, anchor))
+        anchors = sorted(anchors, key=lambda item: item[0])
+        merged = []
+        for knot, state in anchors:
+            if not merged or merged[-1][0] != knot:
+                merged.append((knot, state.copy()))
+            else:
+                merged[-1] = (knot, state.copy())
         for k in range(self.K):
-            ratio = k / max(1, self.K - 1)
-            state_start = k * self.N
-            guess[state_start : state_start + self.body_position_dim] = (
-                self.x0[: self.body_position_dim] + ratio * (self.x_target[: self.body_position_dim] - self.x0[: self.body_position_dim])
-            )
-            guess[state_start + self.body_state_dim : state_start + self.N] = (
-                self.x0[self.body_state_dim :] + ratio * (self.x_target[self.body_state_dim :] - self.x0[self.body_state_dim :])
-            )
-            half_angle = angle * ratio / 2.0
-            q_step = np.concatenate(([np.cos(half_angle)], axis * np.sin(half_angle)))
-            q_k = (L_matrix(q0) @ q_step).ravel()
-            q_k /= np.linalg.norm(q_k)
-            guess[state_start + self.body_com_dim : state_start + self.body_com_dim + 4] = q_k
+            left = merged[0]
+            right = merged[-1]
+            for index in range(len(merged) - 1):
+                if merged[index][0] <= k <= merged[index + 1][0]:
+                    left = merged[index]
+                    right = merged[index + 1]
+                    break
+            k0, s0 = left
+            k1, s1 = right
+            ratio = 0.0 if k1 == k0 else (k - k0) / (k1 - k0)
+            start = k * self.N
+            guess[start : start + 3] = s0[:3] + ratio * (s1[:3] - s0[:3])
+            guess[start + 3 : start + 6] = s0[3:6] + ratio * (s1[3:6] - s0[3:6])
+            guess[start + 10 : start + 13] = s0[10:13] + ratio * (s1[10:13] - s0[10:13])
+            feet0 = s0[self.body_state_dim : self.N]
+            feet1 = s1[self.body_state_dim : self.N]
+            feet_guess = feet0 + ratio * (feet1 - feet0)
+            # Give swing feet a simple arc above ground when clearance is requested.
+            if self.settings.swing_clearance > 0.0:
+                for foot in range(self.feet_number):
+                    if not self.feet_phases[foot, k]:
+                        foot_z = self.body_state_dim + 3 * foot + 2
+                        arc = 4.0 * ratio * (1.0 - ratio) if k1 != k0 else 1.0
+                        feet_guess[3 * foot + 2] = max(feet_guess[3 * foot + 2], self.settings.swing_clearance * arc)
+            guess[start + self.body_state_dim : start + self.N] = feet_guess
+            qa = s0[self.body_com_dim : self.body_com_dim + 4]
+            qb = s1[self.body_com_dim : self.body_com_dim + 4]
+            q = self._slerp(qa, qb, ratio)
+            guess[start + self.body_com_dim : start + self.body_com_dim + 4] = q
+        # ensure hard waypoints are exactly satisfied in initial guess
+        for waypoint in self.hard_waypoints:
+            start = waypoint.knot * self.N
+            if waypoint.position is not None:
+                guess[start : start + 3] = waypoint.position
+            if waypoint.linear_velocity is not None:
+                guess[start + 3 : start + 6] = waypoint.linear_velocity
+            if waypoint.orientation is not None:
+                q = waypoint.orientation.copy()
+                if np.dot(q, guess[start + self.body_com_dim : start + self.body_com_dim + 4]) < 0:
+                    q = -q
+                guess[start + self.body_com_dim : start + self.body_com_dim + 4] = q
+            if waypoint.angular_velocity is not None:
+                guess[start + 10 : start + 13] = waypoint.angular_velocity
+            if waypoint.feet is not None:
+                guess[start + self.body_state_dim : start + self.N] = waypoint.feet
+        # final orientation continuity with initial sign convention
+        q_last = guess[(self.K - 1) * self.N + self.body_com_dim : (self.K - 1) * self.N + self.body_com_dim + 4]
+        if np.dot(q_last, q_target) < 0 and np.linalg.norm(q_target) > 0:
+            q_target = -q_target
         return guess
+
+    def _slerp(self, q0, q1, ratio):
+        q0 = np.asarray(q0, dtype=float).reshape(4)
+        q1 = np.asarray(q1, dtype=float).reshape(4)
+        q0 = q0 / max(np.linalg.norm(q0), 1e-12)
+        q1 = q1 / max(np.linalg.norm(q1), 1e-12)
+        dot = float(np.dot(q0, q1))
+        if dot < 0.0:
+            q1 = -q1
+            dot = -dot
+        dot = np.clip(dot, -1.0, 1.0)
+        if dot > 0.9995:
+            q = q0 + ratio * (q1 - q0)
+            return q / max(np.linalg.norm(q), 1e-12)
+        theta = np.arccos(dot)
+        q = (np.sin((1.0 - ratio) * theta) * q0 + np.sin(ratio * theta) * q1) / np.sin(theta)
+        return q / max(np.linalg.norm(q), 1e-12)
 
     def solve(self, max_iter=100, print_level=3):
         try:

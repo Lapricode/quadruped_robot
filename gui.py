@@ -40,7 +40,7 @@ from config import (
 from dialogs import ask_parameters, choice, number
 from dynamics import INTEGRATION_METHODS, QuadrupedDynamics
 from math_utils import L_matrix, R_to_q, ZYX_to_R, q_to_R
-from optimization import LEG_LENGTH_MODES, ConstraintSettings, TrajectoryOptimization
+from optimization import LEG_LENGTH_MODES, ConstraintSettings, ObjectiveSettings, TrajectoryOptimization, Waypoint
 from widgets import GaitButton, MenuButton, MenuLabel
 
 
@@ -133,6 +133,19 @@ class QuadrupedRobotApi:
         self.friction_coefficient = 1.0
         self.max_body_tilt = None
         self.swing_clearance = 0.0
+        self.objective_control_effort = 1e-4
+        self.objective_control_rate = 1e-3
+        self.objective_body_motion = 1e-2
+        self.objective_nominal_height = 1e-1
+        self.objective_foot_clearance = 5.0
+        self.objective_upright = 1e-2
+        self.objective_waypoint = 1.0
+        self.fix_final_position = True
+        self.fix_final_orientation = True
+        self.fix_final_linear_velocity = True
+        self.fix_final_angular_velocity = False
+        self.fix_final_feet = True
+        self.waypoints = []
 
         self.gaits_sequence = []
         self.current_total_time = self.total_time
@@ -225,7 +238,7 @@ class QuadrupedRobotApi:
         self.menu1_rows = 10
         self.menu2_width = menus_background_width
         self.menu2_height = menus_background_height
-        self.menu2_rows = 16
+        self.menu2_rows = 18
         self.menu3_width = 2 * menus_background_width
         self.menu3_height = self.workspace_height - menus_background_height
         self.menu3_rows = 7
@@ -304,9 +317,13 @@ class QuadrupedRobotApi:
         self.change_max_body_tilt_button = MenuButton(self.menu2, self.tilt_label(), f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(13.4), self.change_max_body_tilt).button
         MenuLabel(self.menu2, "Swing clear.:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(14.4))
         self.change_swing_clearance_button = MenuButton(self.menu2, self.clearance_label(), f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(14.4), self.change_swing_clearance).button
-        MenuLabel(self.menu2, "Optimization /\nSimulation:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 5, menu2_y(15.5))
-        self.run_optimization_simulation_button = MenuButton(self.menu2, "START", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 4, menu2_y(15.5), self.run_optimization_simulation).button
-        self.show_quadruped_trajectory_button = MenuButton(self.menu2, "show", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu2_width / 4, menu2_y(15.5), self.show_quadruped_trajectory).button
+        MenuLabel(self.menu2, "Objective:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(15.2))
+        self.change_objective_button = MenuButton(self.menu2, "weights", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(15.2), self.change_objective_weights).button
+        MenuLabel(self.menu2, "Waypoints:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(16.0))
+        self.manage_waypoints_button = MenuButton(self.menu2, "0", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(16.0), self.manage_waypoints).button
+        MenuLabel(self.menu2, "Optimization /\nSimulation:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 5, menu2_y(16.9))
+        self.run_optimization_simulation_button = MenuButton(self.menu2, "START", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 4, menu2_y(16.9), self.run_optimization_simulation).button
+        self.show_quadruped_trajectory_button = MenuButton(self.menu2, "show", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu2_width / 4, menu2_y(16.9), self.show_quadruped_trajectory).button
 
         MenuLabel(self.menu3, "Gaits Sequence / Scheduling for the feet of the quadruped robot:", f"Arial {menu_font} bold underline", "gold", menu_bg_color, self.menu3_width / 2, 0.5 * self.menu3_height / (self.menu3_rows + 1))
         for index, text in enumerate(["Left Fore (LF):", "Left Hind (LH):", "Right Fore (RF):", "Right Hind (RH):"]):
@@ -607,6 +624,30 @@ class QuadrupedRobotApi:
     def change_swing_clearance(self, event=None):
         self._change_optimization_constraints()
 
+    def change_objective_weights(self, event=None):
+        values = self.ask_fields(
+            "Objective weights",
+            "Set objective weights (0 disables a term):",
+            [
+                number("control_effort", "Control effort weight", self.objective_control_effort, 0.0, None),
+                number("control_rate", "Control rate smoothness weight", self.objective_control_rate, 0.0, None),
+                number("body_motion", "Body motion smoothness weight", self.objective_body_motion, 0.0, None),
+                number("nominal_height", "Nominal COM height weight", self.objective_nominal_height, 0.0, None),
+                number("foot_clearance", "Swing foot clearance soft weight", self.objective_foot_clearance, 0.0, None),
+                number("upright", "Upright (roll/pitch) weight", self.objective_upright, 0.0, None),
+                number("waypoint", "Soft waypoint weight scale", self.objective_waypoint, 0.0, None),
+            ],
+        )
+        if values is None:
+            return
+        self.objective_control_effort = values["control_effort"]
+        self.objective_control_rate = values["control_rate"]
+        self.objective_body_motion = values["body_motion"]
+        self.objective_nominal_height = values["nominal_height"]
+        self.objective_foot_clearance = values["foot_clearance"]
+        self.objective_upright = values["upright"]
+        self.objective_waypoint = values["waypoint"]
+
     def _change_physical_parameters(self, event=None):
         values = self.ask_fields(
             "Quadruped physical parameters",
@@ -886,22 +927,33 @@ class QuadrupedRobotApi:
         com_position = getattr(self, f"{state_name}_com_position")
         body_orientation = getattr(self, f"{state_name}_body_orientation")
         label = "initial" if state_name == "initial" else "final"
-        values = self.ask_fields(
-            f"Change {label} state",
-            f"Set the center of mass position and body orientation at once:",
-            [
-                number("pos_x", f"Center of mass {label} x (m)", com_position[0], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
-                number("pos_y", f"Center of mass {label} y (m)", com_position[1], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
-                number("pos_z", f"Center of mass {label} z (m)", com_position[2], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
-                number("orient_z", f"Body {label} z rotation (degrees)", body_orientation[0], -180, 180),
-                number("orient_y", f"Body {label} y rotation (degrees)", body_orientation[1], -180, 180),
-                number("orient_x", f"Body {label} x rotation (degrees)", body_orientation[2], -180, 180),
-            ],
-        )
+        fields = [
+            number("pos_x", f"Center of mass {label} x (m)", com_position[0], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
+            number("pos_y", f"Center of mass {label} y (m)", com_position[1], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
+            number("pos_z", f"Center of mass {label} z (m)", com_position[2], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
+            number("orient_z", f"Body {label} z rotation (degrees)", body_orientation[0], -360, 360),
+            number("orient_y", f"Body {label} y rotation (degrees)", body_orientation[1], -360, 360),
+            number("orient_x", f"Body {label} x rotation (degrees)", body_orientation[2], -360, 360),
+        ]
+        if state_name == "final":
+            fields += [
+                choice("fix_position", "Fix final position", ["yes", "no"], "yes" if self.fix_final_position else "no"),
+                choice("fix_orientation", "Fix final orientation", ["yes", "no"], "yes" if self.fix_final_orientation else "no"),
+                choice("fix_linear_velocity", "Fix final linear velocity (to zero)", ["yes", "no"], "yes" if self.fix_final_linear_velocity else "no"),
+                choice("fix_angular_velocity", "Fix final angular velocity (to zero)", ["yes", "no"], "yes" if self.fix_final_angular_velocity else "no"),
+                choice("fix_feet", "Fix final feet positions", ["yes", "no"], "yes" if self.fix_final_feet else "no"),
+            ]
+        values = self.ask_fields(f"Change {label} state", "Set state/constraints:", fields)
         if values is None:
             return
         setattr(self, f"{state_name}_com_position", np.array([values["pos_x"], values["pos_y"], values["pos_z"]]))
         setattr(self, f"{state_name}_body_orientation", np.array([values["orient_z"], values["orient_y"], values["orient_x"]]))
+        if state_name == "final":
+            self.fix_final_position = values["fix_position"] == "yes"
+            self.fix_final_orientation = values["fix_orientation"] == "yes"
+            self.fix_final_linear_velocity = values["fix_linear_velocity"] == "yes"
+            self.fix_final_angular_velocity = values["fix_angular_velocity"] == "yes"
+            self.fix_final_feet = values["fix_feet"] == "yes"
 
     def change_quadruped_initial_position(self, event=None):
         self._change_state_parameters("initial")
@@ -1021,6 +1073,88 @@ class QuadrupedRobotApi:
         foot_offsets = self.feet_pos - self.center_of_mass
         return com_position.reshape(3) + (R @ foot_offsets.T).T
 
+    def _knot_from_time(self, time_value):
+        knot = int(round(float(time_value) / self.dt))
+        return max(0, min(self.K - 1 if self.K > 0 else int(round(self.current_total_time / self.dt)), knot))
+
+    def manage_waypoints(self, event=None):
+        while True:
+            summary = f"Waypoints: {len(self.waypoints)}\n"
+            for i, wp in enumerate(self.waypoints):
+                t = wp.knot * self.dt
+                parts = []
+                if wp.position is not None: parts.append("pos")
+                if wp.orientation is not None: parts.append("ori")
+                if wp.linear_velocity is not None: parts.append("v")
+                if wp.angular_velocity is not None: parts.append("w")
+                if wp.feet is not None: parts.append("feet")
+                summary += f"{i+1}. k={wp.knot} t={t:.2f}s {wp.mode} [{','.join(parts) or 'empty'}]\n"
+            values = self.ask_fields(
+                "Waypoints",
+                summary + "\nChoose action:",
+                [choice("action", "Action", ["add", "remove", "clear", "close"], "add")],
+            )
+            if values is None or values["action"] == "close":
+                break
+            if values["action"] == "clear":
+                self.waypoints = []
+            elif values["action"] == "remove" and self.waypoints:
+                options = [str(i + 1) for i in range(len(self.waypoints))]
+                v = self.ask_fields("Remove waypoint", "Select waypoint index:", [choice("index", "Waypoint", options, options[-1])])
+                if v is not None:
+                    self.waypoints.pop(int(v["index"]) - 1)
+            elif values["action"] == "add":
+                self._add_waypoint_dialog()
+        self.manage_waypoints_button.configure(text=str(len(self.waypoints)))
+
+    def _add_waypoint_dialog(self):
+        max_time = self.current_total_time
+        values = self.ask_fields(
+            "Add waypoint",
+            "Define an intermediate/final body pose. Use 'nan' in a field is not supported; select which parts to constrain.",
+            [
+                number("time", "Time (sec)", min(0.5 * max_time, max_time), 0.0, max_time),
+                choice("mode", "Mode", ["hard", "soft"], "hard"),
+                number("weight", "Soft weight (used if soft)", 100.0, 0.0, None),
+                choice("use_position", "Constrain position", ["yes", "no"], "yes"),
+                number("pos_x", "Position x (m)", self.initial_com_position[0]),
+                number("pos_y", "Position y (m)", self.initial_com_position[1]),
+                number("pos_z", "Position z (m)", self.initial_com_position[2]),
+                choice("use_orientation", "Constrain orientation", ["yes", "no"], "yes"),
+                number("yaw", "Yaw z (deg)", 0.0, -360.0, 360.0),
+                number("pitch", "Pitch y (deg)", 0.0, -360.0, 360.0),
+                number("roll", "Roll x (deg)", 0.0, -360.0, 360.0),
+                choice("use_linear_velocity", "Constrain linear velocity", ["yes", "no"], "no"),
+                number("vel_x", "Linear velocity x (m/s)", 0.0),
+                number("vel_y", "Linear velocity y (m/s)", 0.0),
+                number("vel_z", "Linear velocity z (m/s)", 0.0),
+                choice("use_angular_velocity", "Constrain angular velocity", ["yes", "no"], "no"),
+                number("omega_x", "Angular velocity x (rad/s)", 0.0),
+                number("omega_y", "Angular velocity y (rad/s)", 0.0),
+                number("omega_z", "Angular velocity z (rad/s)", 0.0),
+                choice("use_feet", "Constrain feet positions (current model pose)", ["yes", "no"], "no"),
+            ],
+        )
+        if values is None:
+            return
+        knot = int(round(values["time"] / self.dt))
+        knot = max(0, min(int(round(self.current_total_time / self.dt)), knot))
+        waypoint = Waypoint(knot=knot, mode=values["mode"], weight=values["weight"], label=f"t={values['time']:.2f}")
+        if values["use_position"] == "yes":
+            waypoint.position = np.array([values["pos_x"], values["pos_y"], values["pos_z"]], dtype=float)
+        if values["use_orientation"] == "yes":
+            waypoint.orientation = R_to_q(ZYX_to_R(values["yaw"], values["pitch"], values["roll"]))
+        if values["use_linear_velocity"] == "yes":
+            waypoint.linear_velocity = np.array([values["vel_x"], values["vel_y"], values["vel_z"]], dtype=float)
+        if values["use_angular_velocity"] == "yes":
+            waypoint.angular_velocity = np.array([values["omega_x"], values["omega_y"], values["omega_z"]], dtype=float)
+        if values["use_feet"] == "yes":
+            pos = waypoint.position if waypoint.position is not None else self.initial_com_position
+            orient = np.array([values["yaw"], values["pitch"], values["roll"]], dtype=float)
+            waypoint.feet = self._world_foot_positions(pos, orient).ravel()
+        self.waypoints.append(waypoint)
+        self.waypoints.sort(key=lambda item: item.knot)
+
     def run_optimization_simulation(self, event=None):
         settings_summary = (
             f"Are you sure you want to run the optimization procedure?\n\n"
@@ -1028,7 +1162,9 @@ class QuadrupedRobotApi:
             f"Leg length: {self.leg_length_mode}\n"
             f"Friction coefficient: {self.friction_coefficient:.2f}\n"
             f"Maximum body tilt: {self.tilt_label()}\n"
-            f"Swing clearance: {self.clearance_label()}"
+            f"Swing clearance: {self.clearance_label()}\n"
+            f"Waypoints: {len(self.waypoints)}\n"
+            f"Objective: effort={self.objective_control_effort:g}, smooth={self.objective_body_motion:g}"
         )
         if not ms.askyesno("Run optimization/simulation", settings_summary):
             return
@@ -1060,16 +1196,41 @@ class QuadrupedRobotApi:
             swing_clearance=self.swing_clearance,
             leg_bounds=np.array(self.legs_bounds),
             max_force=10 * self.mass * self.g,
+            fix_final_position=self.fix_final_position,
+            fix_final_orientation=self.fix_final_orientation,
+            fix_final_linear_velocity=self.fix_final_linear_velocity,
+            fix_final_angular_velocity=self.fix_final_angular_velocity,
+            fix_final_feet=self.fix_final_feet,
+        )
+        objective = ObjectiveSettings(
+            control_effort=self.objective_control_effort,
+            control_rate=self.objective_control_rate,
+            body_motion=self.objective_body_motion,
+            nominal_height=self.objective_nominal_height,
+            foot_clearance=self.objective_foot_clearance,
+            upright=self.objective_upright,
+            waypoint=self.objective_waypoint,
         )
         model = QuadrupedDynamics(self.mass, self.g, self.I, self.feet_number)
-        problem = TrajectoryOptimization(model, x0, x_target, self.K, self.dt, self.feet_phases, settings, integration_method=self.integration_method)
-        xopt, info = problem.solve()
+        problem = TrajectoryOptimization(
+            model, x0, x_target, self.K, self.dt, self.feet_phases, settings,
+            integration_method=self.integration_method,
+            objective_settings=objective,
+            waypoints=self.waypoints,
+        )
+        try:
+            xopt, info = problem.solve()
+        except Exception as exc:
+            ms.showerror("Optimization error", f"{type(exc).__name__}: {exc}")
+            return
         self.trajectory_states_list = [xopt[k * self.N : (k + 1) * self.N] for k in range(self.K)]
         self.trajectory_control_inputs_list = [xopt[self.K * self.N + k * self.M : self.K * self.N + (k + 1) * self.M] for k in range(self.K - 1)]
-        if info["status"] == 0:
-            ms.showinfo("Optimization Info", "Successful optimization!")
+        status = info.get("status", -1)
+        status_msg = info.get("status_msg", "")
+        if status == 0:
+            ms.showinfo("Optimization Info", f"Successful optimization!\n\nstatus={status} {status_msg}")
         else:
-            ms.showinfo("Optimization Info", "The maximum number of iterations was reached. Unsuccessful optimization!")
+            ms.showwarning("Optimization Info", f"Optimization finished without full success.\n\nstatus={status} {status_msg}\n\nTry softer waypoints/constraints, more iterations, or different gait/timing.")
         self.quadruped_traj_com_locations = []
         self.quadruped_traj_body_orientations = []
         self.quadruped_traj_feet_positions = []

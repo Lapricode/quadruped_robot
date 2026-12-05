@@ -3,7 +3,7 @@ import pytest
 
 from config import DEFAULT_BODY_LENGTH_X, DEFAULT_BODY_LENGTH_Y, DEFAULT_BODY_LENGTH_Z, DEFAULT_CENTER_OF_MASS, DEFAULT_FEET_HEIGHT, DEFAULT_FEET_POS
 from dynamics import INTEGRATION_METHODS, QuadrupedDynamics
-from optimization import ConstraintSettings, TrajectoryOptimization
+from optimization import ConstraintSettings, ObjectiveSettings, TrajectoryOptimization, Waypoint
 
 
 def make_problem(leg_length_mode="off", integration_method="Euler", max_body_tilt=30.0, swing_clearance=0.05):
@@ -119,3 +119,71 @@ def test_missing_jacobian_pattern_key_is_rejected():
     problem = make_problem("off", "Euler", max_body_tilt=None, swing_clearance=0.0)
     with pytest.raises(ValueError, match="Jacobian index not found in sparsity pattern"):
         problem.jacobian_index(np.array([problem.m]), np.array([0]))
+
+
+def test_objective_gradient_matches_finite_difference():
+    problem = make_problem("off", "Euler", max_body_tilt=30.0, swing_clearance=0.05)
+    problem.objective_settings = ObjectiveSettings(
+        control_effort=1e-3,
+        control_rate=2e-3,
+        body_motion=3e-2,
+        nominal_height=1e-1,
+        foot_clearance=5.0,
+        upright=2e-2,
+        waypoint=1.0,
+    )
+    problem.waypoints = problem._normalize_waypoints([
+        Waypoint(knot=1, position=np.array([1.2, 1.1, 0.55]), orientation=np.array([1.0, 0.0, 0.0, 0.0]), mode="soft", weight=50.0),
+        Waypoint(knot=2, angular_velocity=np.array([0.0, 0.1, 0.0]), linear_velocity=np.array([0.1, 0.0, 0.0]), mode="soft", weight=10.0),
+    ])
+    problem.soft_waypoints = [w for w in problem.waypoints if w.mode == "soft"]
+    x = problem.initial_guess() + problem.initial_guess_values
+    grad = problem.gradient(x)
+    numeric = np.zeros_like(grad)
+    eps = 1e-6
+    for i in range(x.size):
+        step = np.zeros_like(x)
+        step[i] = eps
+        numeric[i] = (problem.objective(x + step) - problem.objective(x - step)) / (2 * eps)
+    assert np.allclose(grad, numeric, rtol=1e-4, atol=1e-6)
+
+
+def test_soft_leg_length_mode_has_no_hard_rows_but_penalizes():
+    problem = make_problem("soft", "Euler", max_body_tilt=None, swing_clearance=0.0)
+    problem.settings.leg_length_weight = 10.0
+    assert problem.leg_length_dim == 0
+    x = problem.initial_guess()
+    obj0 = problem.objective(x)
+    x2 = x.copy()
+    x2[problem.body_state_dim + 2] += 0.1
+    obj1 = problem.objective(x2)
+    assert obj1 > obj0
+
+
+def test_hard_waypoint_pins_bounds_and_guess():
+    base = make_problem("off", "Euler", max_body_tilt=None, swing_clearance=0.0)
+    waypoint = Waypoint(knot=2, position=np.array([1.5, 1.2, base.x0[2]]), orientation=np.array([1.0, 0.0, 0.0, 0.0]), mode="hard")
+    problem = TrajectoryOptimization(base.model, base.x0, base.x_target, base.K, base.dt, base.feet_phases, base.settings, "Euler", ObjectiveSettings(), [waypoint])
+    lower, upper = problem.variable_bounds()
+    start = 2 * problem.N
+    assert np.allclose(lower[start:start+3], waypoint.position)
+    assert np.allclose(upper[start:start+3], waypoint.position)
+    guess = problem.initial_guess()
+    assert np.allclose(guess[start:start+3], waypoint.position)
+    assert np.allclose(guess[start+6:start+10], waypoint.orientation)
+
+
+def test_final_state_fix_flags():
+    base = make_problem("off", "Euler", max_body_tilt=None, swing_clearance=0.0)
+    base.settings.fix_final_feet = False
+    base.settings.fix_final_orientation = False
+    lower, upper = base.variable_bounds()
+    start = (base.K - 1) * base.N
+    # position still fixed by default
+    assert np.allclose(lower[start:start+3], base.x_target[:3])
+    # orientation now free
+    assert np.all(lower[start+6:start+10] == -np.inf)
+    assert np.all(upper[start+6:start+10] == np.inf)
+    # feet xy now free (z remains constrained by contact/non-penetration rules)
+    assert np.all(lower[start+base.body_state_dim:start+base.body_state_dim+2] == -np.inf)
+    assert np.all(upper[start+base.body_state_dim:start+base.body_state_dim+2] == np.inf)
