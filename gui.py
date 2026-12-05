@@ -894,6 +894,18 @@ class QuadrupedRobotApi:
         self.apply_workspace_transformation()
         self.status = "Showing final state."
 
+    def replay_trajectory(self):
+        if self.optimization_pending:
+            self.status = "Optimization is still running."
+            return
+        if not self.trajectory_states_list or self.K <= 0:
+            self.status = "No optimized trajectory to replay."
+            return
+        self.trajectory_steps_counter = 0
+        self.simulation_is_running = True
+        self.last_sim_ms = pygame.time.get_ticks()
+        self.status = "Replaying optimized trajectory."
+
     # ---------- rendering / main loop ----------
     def layout(self):
         w, h = self.screen.get_size()
@@ -923,38 +935,96 @@ class QuadrupedRobotApi:
 
     def _build_buttons(self):
         x = self.panel.x + 10
-        y = self.panel.y + 10 - self.scroll_panel
+        y = self.panel.y + 42 - self.scroll_panel
         w = (self.panel.w - 30) // 2
-        h = 30
-        defs = [
-            ("Simulation", self.edit_simulation), ("View", self.edit_view),
-            ("Model", self.edit_model), ("Inertia", self.edit_inertia),
-            ("Initial state", self.edit_initial_state), ("Final state", self.edit_final_state),
-            ("Constraints/Objective", self.edit_constraints_objective), ("Waypoints", self.manage_waypoints),
-            ("Show initial", self.visualize_quadruped_initial_state), ("Show final", self.visualize_quadruped_final_state),
-            ("Run optimization", self.run_optimization_simulation), ("Reset view", self.reset_workspace),
-            ("Default model", self.get_default_quadruped_robot_model), ("Model info", self.show_current_quadruped_robot_model),
-            ("Toggle terrain", lambda: self._toggle("axis_terrain_enable", "terrain")),
-            ("Toggle robot", lambda: self._toggle("quadruped_robot_enable", "robot")),
-            ("Toggle points", lambda: self._toggle("quadruped_points_enable", "points")),
-            (f"Move: {self.chosen_move_type}", self.cycle_move_type),
-            ("Apply to cycle", self.apply_move_type_to_cycle), ("Apply to all", self.apply_move_type_to_all_cycles),
-            ("Prev cycle", lambda: self._change_cycle(-1)), ("Next cycle", lambda: self._change_cycle(1)),
-            ("Clear gaits", self.clear_gaits), ("New gait grid", self.make_gaits_sequence_grid),
-        ]
+        h = 28
+        gap = 8
         self.buttons = []
-        for i, (text, action) in enumerate(defs):
-            col = i % 2
-            row = i // 2
-            rect = pygame.Rect(x + col * (w + 10), y + row * (h + 8), w, h)
-            self.buttons.append(Button(rect, text, action))
-        self.panel_content_h = ((len(defs) + 1) // 2) * (h + 8) + 20
+        self.panel_sections = []
+
+        if not hasattr(self, "menu_section"):
+            self.menu_section = "Trajectory"
+
+        tabs = ["Setup", "Motion", "Trajectory", "View"]
+        tab_w = (self.panel.w - 20 - (len(tabs) - 1) * 6) // len(tabs)
+        for i, tab in enumerate(tabs):
+            rect = pygame.Rect(self.panel.x + 10 + i * (tab_w + 6), self.panel.y + 10, tab_w, 24)
+            active = tab == self.menu_section
+            self.buttons.append(Button(
+                rect, tab, lambda t=tab: self._set_menu_section(t),
+                bg=(70, 90, 130) if active else (50, 56, 70),
+                fg=(255, 255, 255),
+            ))
+
+        sections = {
+            "Setup": [
+                ("Simulation", [
+                    ("Simulation", self.edit_simulation),
+                    ("Model", self.edit_model),
+                    ("Inertia", self.edit_inertia),
+                    ("Default model", self.get_default_quadruped_robot_model),
+                    ("Model info", self.show_current_quadruped_robot_model),
+                ]),
+                ("State / constraints", [
+                    ("Initial state", self.edit_initial_state),
+                    ("Final state", self.edit_final_state),
+                    ("Constraints/Objective", self.edit_constraints_objective),
+                    ("Waypoints", self.manage_waypoints),
+                ]),
+            ],
+            "Motion": [
+                ("Gait editing", [
+                    (f"Move: {self.chosen_move_type}", self.cycle_move_type),
+                    ("Apply to cycle", self.apply_move_type_to_cycle),
+                    ("Apply to all", self.apply_move_type_to_all_cycles),
+                    ("Prev cycle", lambda: self._change_cycle(-1)),
+                    ("Next cycle", lambda: self._change_cycle(1)),
+                    ("Clear gaits", self.clear_gaits),
+                    ("New gait grid", self.make_gaits_sequence_grid),
+                ]),
+            ],
+            "Trajectory": [
+                ("Optimization / playback", [
+                    ("Run optimization", self.run_optimization_simulation),
+                    ("Replay trajectory", self.replay_trajectory),
+                    ("Show initial", self.visualize_quadruped_initial_state),
+                    ("Show final", self.visualize_quadruped_final_state),
+                ]),
+            ],
+            "View": [
+                ("Viewport", [
+                    ("View settings", self.edit_view),
+                    ("Reset view", self.reset_workspace),
+                    ("Toggle terrain", lambda: self._toggle("axis_terrain_enable", "terrain")),
+                    ("Toggle robot", lambda: self._toggle("quadruped_robot_enable", "robot")),
+                    ("Toggle points", lambda: self._toggle("quadruped_points_enable", "points")),
+                ]),
+            ],
+        }
+
+        for title, defs in sections.get(self.menu_section, []):
+            self.panel_sections.append((title, x, y))
+            y += 22
+            for i, (text, action) in enumerate(defs):
+                col = i % 2
+                row = i // 2
+                rect = pygame.Rect(x + col * (w + gap), y + row * (h + gap), w, h)
+                self.buttons.append(Button(rect, text, action))
+            rows = (len(defs) + 1) // 2
+            y += rows * (h + gap) + 10
+
+        self.panel_content_h = (y + self.scroll_panel) - (self.panel.y + 42) + 20
         self.scroll_panel = max(0, min(self.scroll_panel, self._panel_max_scroll()))
 
     def cycle_move_type(self):
         i = self.move_types_list.index(self.chosen_move_type)
         self.chosen_move_type = self.move_types_list[(i + 1) % len(self.move_types_list)]
         self.status = f"Move type: {self.chosen_move_type}"
+        self._build_buttons()
+
+    def _set_menu_section(self, section):
+        self.menu_section = section
+        self.scroll_panel = 0
         self._build_buttons()
 
     def _change_cycle(self, delta):
@@ -1022,17 +1092,22 @@ class QuadrupedRobotApi:
         pygame.draw.rect(self.screen, (30, 33, 40), self.panel, border_radius=8)
         pygame.draw.rect(self.screen, (90, 95, 110), self.panel, 1, border_radius=8)
         draw_text(self.screen, "Controls", (self.panel.x + 10, self.panel.y + 8), (255, 220, 120), ui_module.FONT_BIG)
-        info_y = self.panel.y + 42
-        # draw buttons with clipping
+        # tabs
         old_clip = self.screen.get_clip()
-        self.screen.set_clip(self._panel_button_clip())
         mouse_position = pygame.mouse.get_pos()
         for b in self.buttons:
-            # offset by header
-            b.rect.y += 36
+            if b.rect.y < self.panel.y + 40:
+                b.hover = b.rect.collidepoint(mouse_position)
+                b.draw(self.screen)
+        # section labels + action buttons
+        self.screen.set_clip(self._panel_button_clip())
+        for title, sx, sy in getattr(self, "panel_sections", []):
+            draw_text(self.screen, title, (sx, sy), (170, 210, 255), ui_module.FONT_SMALL)
+        for b in self.buttons:
+            if b.rect.y < self.panel.y + 40:
+                continue
             b.hover = b.rect.collidepoint(mouse_position)
             b.draw(self.screen)
-            b.rect.y -= 36
         self.screen.set_clip(old_clip)
         # status box
         lines = [
@@ -1145,11 +1220,11 @@ class QuadrupedRobotApi:
             if event.button == 1:
                 # buttons
                 for b in self.buttons:
-                    # compare with shifted draw rect
-                    rect = b.rect.move(0, 36)
-                    if rect.collidepoint(event.pos) and self._panel_button_clip().collidepoint(event.pos):
+                    rect = b.rect
+                    in_panel = rect.y < self.panel.y + 40 or self._panel_button_clip().collidepoint(event.pos)
+                    if rect.collidepoint(event.pos) and in_panel:
                         if self.optimization_pending and b.text not in {
-                            "View", "Reset view", "Toggle terrain", "Toggle robot", "Toggle points", "Model info"
+                            "Setup", "Motion", "Trajectory", "View", "View settings", "Reset view", "Toggle terrain", "Toggle robot", "Toggle points", "Model info"
                         }:
                             self.status = "Controls are locked while optimization is running."
                             return
