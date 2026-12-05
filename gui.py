@@ -836,16 +836,9 @@ class QuadrupedRobotApi:
             self._build_buttons()
             return
 
-        # IPOPT may return a finite iterate even when it detected infeasibility,
-        # exhausted its iteration budget, or otherwise failed. Do not silently
-        # present such an iterate as a successful simulated trajectory.
         status = info.get("status", -1) if isinstance(info, dict) else -1
         status_message = info.get("status_msg", "") if isinstance(info, dict) else ""
-        if status not in (0, 1, 6):
-            detail = f" {status_message}" if status_message else ""
-            self.status = f"Optimization did not produce an accepted solution (status={status}).{detail}"
-            self._build_buttons()
-            return
+        accepted = status in (0, 1, 6)
 
         self.K = knot_count
         self.N = state_dim
@@ -871,7 +864,11 @@ class QuadrupedRobotApi:
             for state in self.trajectory_states_list
         ]
         self.trajectory_steps_counter = 0
-        self.status = f"Optimization status={status} {status_message}".strip()
+        if accepted:
+            self.status = f"Optimization status={status} {status_message}".strip()
+        else:
+            detail = f" {status_message}" if status_message else ""
+            self.status = f"Optimization not fully successful (status={status}).{detail} Trajectory loaded; replay available."
         self.simulation_is_running = True
         self.last_sim_ms = pygame.time.get_ticks()
         self._build_buttons()
