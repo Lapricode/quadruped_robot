@@ -41,42 +41,95 @@ def q_to_R_2(q):
 
 
 def R_to_q(R):
-    r00, r01, r02 = R[0, 0], R[0, 1], R[0, 2]
-    r10, r11, r12 = R[1, 0], R[1, 1], R[1, 2]
-    r20, r21, r22 = R[2, 0], R[2, 1], R[2, 2]
-    s = 0.5 * np.sqrt(max(0.0, 1.0 + r00 + r11 + r22))
-    if s < 1e-12:
-        if r00 > r11 and r00 > r22:
-            v1 = np.sqrt(max(0.0, (1.0 + r00 - r11 - r22) / 4.0))
-            s = 0.0
-            v2 = (r01 + r10) / (4 * v1)
-            v3 = (r02 + r20) / (4 * v1)
-        elif r11 > r22:
-            v2 = np.sqrt(max(0.0, (1.0 + r11 - r00 - r22) / 4.0))
-            s = 0.0
-            v1 = (r01 + r10) / (4 * v2)
-            v3 = (r12 + r21) / (4 * v2)
-        else:
-            v3 = np.sqrt(max(0.0, (1.0 + r22 - r00 - r11) / 4.0))
-            s = 0.0
-            v1 = (r02 + r20) / (4 * v3)
-            v2 = (r12 + r21) / (4 * v3)
+    rotation = np.asarray(R, dtype=float)
+    if rotation.shape != (3, 3) or not np.all(np.isfinite(rotation)):
+        raise ValueError("R must be a finite 3x3 rotation matrix")
+    if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6) or not np.isclose(
+        np.linalg.det(rotation), 1.0, atol=1e-6
+    ):
+        raise ValueError("R must be orthonormal with determinant +1")
+
+    # Select the largest of the four diagonal expressions.  This avoids the
+    # division by a near-zero scalar quaternion component at rotations near
+    # 180 degrees.
+    trace = float(np.trace(rotation))
+    if trace > 0.0:
+        scale = 2.0 * np.sqrt(max(0.0, trace + 1.0))
+        q = np.array([
+            0.25 * scale,
+            (rotation[2, 1] - rotation[1, 2]) / scale,
+            (rotation[0, 2] - rotation[2, 0]) / scale,
+            (rotation[1, 0] - rotation[0, 1]) / scale,
+        ])
     else:
-        v1 = (r21 - r12) / (4 * s)
-        v2 = (r02 - r20) / (4 * s)
-        v3 = (r10 - r01) / (4 * s)
-    q = np.array([s, v1, v2, v3])
-    return q / np.linalg.norm(q)
+        diagonal = np.diag(rotation)
+        axis = int(np.argmax(diagonal))
+        if axis == 0:
+            scale = 2.0 * np.sqrt(max(0.0, 1.0 + rotation[0, 0] - rotation[1, 1] - rotation[2, 2]))
+            q = np.array([
+                (rotation[2, 1] - rotation[1, 2]) / scale,
+                0.25 * scale,
+                (rotation[0, 1] + rotation[1, 0]) / scale,
+                (rotation[0, 2] + rotation[2, 0]) / scale,
+            ])
+        elif axis == 1:
+            scale = 2.0 * np.sqrt(max(0.0, 1.0 - rotation[0, 0] + rotation[1, 1] - rotation[2, 2]))
+            q = np.array([
+                (rotation[0, 2] - rotation[2, 0]) / scale,
+                (rotation[0, 1] + rotation[1, 0]) / scale,
+                0.25 * scale,
+                (rotation[1, 2] + rotation[2, 1]) / scale,
+            ])
+        else:
+            scale = 2.0 * np.sqrt(max(0.0, 1.0 - rotation[0, 0] - rotation[1, 1] + rotation[2, 2]))
+            q = np.array([
+                (rotation[1, 0] - rotation[0, 1]) / scale,
+                (rotation[0, 2] + rotation[2, 0]) / scale,
+                (rotation[1, 2] + rotation[2, 1]) / scale,
+                0.25 * scale,
+            ])
+    norm = np.linalg.norm(q)
+    if not np.isfinite(norm) or norm < 1e-12:
+        raise ValueError("Could not convert the rotation matrix to a quaternion")
+    return q / norm
 
 
 def ZYX_to_R(z, y, x):
+    """Convert yaw, pitch, roll (degrees) to a body-to-world rotation.
+
+    The stated ZYX convention is ``Rz(yaw) @ Ry(pitch) @ Rx(roll)``.
+    """
     x = np.deg2rad(x)
     y = np.deg2rad(y)
     z = np.deg2rad(z)
     Rx = np.array([[1, 0, 0], [0, np.cos(x), -np.sin(x)], [0, np.sin(x), np.cos(x)]])
     Ry = np.array([[np.cos(y), 0, np.sin(y)], [0, 1, 0], [-np.sin(y), 0, np.cos(y)]])
     Rz = np.array([[np.cos(z), -np.sin(z), 0], [np.sin(z), np.cos(z), 0], [0, 0, 1]])
-    return Rx @ Ry @ Rz
+    return Rz @ Ry @ Rx
+
+
+def R_to_ZYX(R):
+    """Return yaw, pitch, roll (degrees) for a ZYX rotation matrix."""
+    rotation = np.asarray(R, dtype=float)
+    if rotation.shape != (3, 3) or not np.all(np.isfinite(rotation)):
+        raise ValueError("R must be a finite 3x3 rotation matrix")
+    if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6) or not np.isclose(
+        np.linalg.det(rotation), 1.0, atol=1e-6
+    ):
+        raise ValueError("R must be orthonormal with determinant +1")
+
+    sin_pitch = np.clip(-rotation[2, 0], -1.0, 1.0)
+    pitch = np.arcsin(sin_pitch)
+    cos_pitch = np.cos(pitch)
+    if abs(cos_pitch) > 1e-8:
+        yaw = np.arctan2(rotation[1, 0], rotation[0, 0])
+        roll = np.arctan2(rotation[2, 1], rotation[2, 2])
+    else:
+        # At gimbal lock yaw and roll are not independently observable.
+        # Use roll=0 and retain the combined rotation in yaw.
+        yaw = np.arctan2(-rotation[0, 1], rotation[1, 1])
+        roll = 0.0
+    return np.rad2deg(np.array([yaw, pitch, roll]))
 
 
 def dRTt_dq(q, t):

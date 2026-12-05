@@ -1,3 +1,5 @@
+import math
+
 import pygame
 
 pygame.font.init()
@@ -115,34 +117,65 @@ class FormOverlay:
         self._layout(pygame.Rect(100, 80, 700, 500))
 
     def _layout(self, rect):
+        # Re-layouts happen while scrolling and when the window is resized.
+        # Preserve the live editor state; rebuilding inputs from FieldSpec.value
+        # here would silently discard anything the user had typed or selected.
+        previous_inputs = getattr(self, "inputs", [])
+        previous_choices = getattr(self, "choice_indices", [])
+
         self.rect = rect
         self.inputs = []
         self.choice_indices = []
+        self.content_bottom = rect.y + 60 + len(self.fields) * 36
+        visible_bottom = rect.bottom - 60
+        self.max_scroll = max(0, self.content_bottom - visible_bottom)
+        self.scroll = max(0, min(self.scroll, self.max_scroll))
         y = rect.y + 60 - self.scroll
-        for field in self.fields:
+        for index, field in enumerate(self.fields):
             if field.kind == "choice":
                 choices = field.choices
-                idx = choices.index(field.value) if field.value in choices else 0
+                if index < len(previous_choices) and previous_choices[index] is not None:
+                    idx = previous_choices[index] % len(choices)
+                else:
+                    idx = choices.index(field.value) if field.value in choices else 0
                 self.choice_indices.append(idx)
                 self.inputs.append(None)
             else:
                 self.choice_indices.append(None)
-                self.inputs.append(TextInput((rect.x + rect.w - 260, y - 2, 220, 28), field.value, numeric=True))
+                previous = previous_inputs[index] if index < len(previous_inputs) else None
+                value = previous.value if previous is not None else field.value
+                input_box = TextInput((rect.x + rect.w - 260, y - 2, 220, 28), value, numeric=True)
+                if previous is not None:
+                    input_box.active = previous.active
+                self.inputs.append(input_box)
             y += 36
-        self.content_bottom = y + self.scroll
         self.ok_button = Button((rect.right - 190, rect.bottom - 50, 80, 34), "OK", self.submit)
         self.cancel_button = Button((rect.right - 100, rect.bottom - 50, 80, 34), "Cancel", self.cancel, bg=(80, 50, 50))
 
     def layout(self, surface_rect):
-        w = min(860, surface_rect.w - 80)
-        h = min(620, surface_rect.h - 80)
+        w = max(520, min(860, surface_rect.w - 80))
+        h = max(360, min(620, surface_rect.h - 80))
         rect = pygame.Rect(0, 0, w, h)
         rect.center = surface_rect.center
         self._layout(rect)
 
     def handle(self, event):
+        if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+            self.cancel()
+            return True
+        if event.type == pygame.KEYDOWN and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            self.submit()
+            return True
+        if event.type == pygame.KEYDOWN and event.key == pygame.K_TAB:
+            editable = [inp for inp in self.inputs if inp is not None]
+            if editable:
+                current = next((i for i, inp in enumerate(editable) if inp.active), -1)
+                for inp in editable:
+                    inp.active = False
+                editable[(current + 1) % len(editable)].active = True
+            return True
         if event.type == pygame.MOUSEWHEEL:
-            self.scroll = max(0, self.scroll - event.y * 30)
+            self.scroll = max(0, min(self.max_scroll, self.scroll - event.y * 30))
             self._layout(self.rect)
             return True
         if self.ok_button.handle(event) or self.cancel_button.handle(event):
@@ -169,12 +202,6 @@ class FormOverlay:
             y += 36
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and self.rect.collidepoint(event.pos):
             return True
-        if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-            self.cancel()
-            return True
-        if event.type == pygame.KEYDOWN and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-            # don't submit while typing? submit is fine
-            pass
         return self.rect.collidepoint(getattr(event, 'pos', self.rect.center))
 
     def submit(self):
@@ -188,6 +215,9 @@ class FormOverlay:
                     val = float(raw)
                 except ValueError:
                     self.error = f"Invalid number for {field.label}"
+                    return
+                if not math.isfinite(val):
+                    self.error = f"{field.label} must be a finite number"
                     return
                 if field.minimum is not None and val < field.minimum:
                     self.error = f"{field.label} must be >= {field.minimum}"

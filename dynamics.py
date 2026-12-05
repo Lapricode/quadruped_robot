@@ -23,9 +23,29 @@ class QuadrupedDynamics:
     def __init__(self, mass, gravity, inertia, feet_number=FEET_NUMBER):
         self.mass = float(mass)
         self.g = float(gravity)
-        self.I = np.asarray(inertia, dtype=float).reshape(3, 3)
+        try:
+            feet_count = int(feet_number)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("feet_number must be a positive integer") from exc
+        if feet_count != feet_number:
+            raise ValueError("feet_number must be a positive integer")
+        self.feet_number = feet_count
+        if not np.isfinite(self.mass) or self.mass <= 0.0:
+            raise ValueError("mass must be a finite positive number")
+        if not np.isfinite(self.g) or self.g <= 0.0:
+            raise ValueError("gravity must be a finite positive number")
+        if self.feet_number < 1:
+            raise ValueError("feet_number must be at least one")
+        self.I = np.asarray(inertia, dtype=float)
+        if self.I.shape != (3, 3) or not np.all(np.isfinite(self.I)):
+            raise ValueError("inertia must be a finite 3x3 matrix")
+        if not np.allclose(self.I, self.I.T, rtol=1e-9, atol=1e-12):
+            raise ValueError("inertia must be symmetric")
+        try:
+            np.linalg.cholesky(self.I)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("inertia must be positive definite") from exc
         self.inv_I = np.linalg.inv(self.I)
-        self.feet_number = int(feet_number)
         self.body_state_dim = BODY_STATE_DIM
         self.body_position_dim = BODY_POSITION_DIM
         self.body_com_dim = BODY_COM_DIM
@@ -35,8 +55,13 @@ class QuadrupedDynamics:
 
     def effective_forces(self, u, contacts):
         forces = np.asarray(u, dtype=float).reshape(self.feet_number, 3).copy()
+        contact_mask = np.asarray(contacts, dtype=bool).reshape(-1)
+        if contact_mask.size != self.feet_number:
+            raise ValueError(f"contacts must contain {self.feet_number} values")
+        if not np.all(np.isfinite(forces)):
+            raise ValueError("control forces must be finite")
         for foot in range(self.feet_number):
-            if not contacts[foot]:
+            if not contact_mask[foot]:
                 forces[foot] = 0.0
         return forces
 
@@ -80,13 +105,14 @@ class QuadrupedDynamics:
     def dynamics_du(self, x_quad, u, contacts):
         x = np.asarray(x_quad, dtype=float).reshape(self.N)
         forces = self.effective_forces(u, contacts)
+        contact_mask = np.asarray(contacts, dtype=bool).reshape(-1)
         com = x[:3]
         q = x[QUATERNION_SLICE]
         feet = x[FEET_SLICE].reshape(self.feet_number, 3)
         R = q_to_R(q)
         derivative = np.zeros((self.body_state_dim, self.M))
         for foot in range(self.feet_number):
-            contact = 1.0 if contacts[foot] else 0.0
+            contact = 1.0 if contact_mask[foot] else 0.0
             derivative[3:6, 3 * foot : 3 * (foot + 1)] = np.eye(3) / self.mass * contact
             derivative[ANGULAR_VELOCITY_SLICE, 3 * foot : 3 * (foot + 1)] = self.inv_I @ R.T @ hat(feet[foot] - com) * contact
         return derivative
@@ -110,6 +136,9 @@ def _quaternion_rate_dq(omega):
 def integrate_body_state(x, u, model, contacts, dt, method):
     x = np.asarray(x, dtype=float).reshape(model.N)
     u = np.asarray(u, dtype=float).reshape(model.M)
+    dt = float(dt)
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt must be a finite positive number")
     if method == "Euler":
         return x[: model.body_state_dim] + model.dynamics(x, u, contacts) * dt
     if method == "Semi-implicit Euler":
@@ -130,6 +159,9 @@ def integrate_body_state(x, u, model, contacts, dt, method):
 def integrate_body_state_jacobians(x, u, model, contacts, dt, method):
     x = np.asarray(x, dtype=float).reshape(model.N)
     u = np.asarray(u, dtype=float).reshape(model.M)
+    dt = float(dt)
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt must be a finite positive number")
     if method == "Euler":
         return np.eye(model.body_state_dim, model.N) + model.dynamics_dx(x, u, contacts) * dt, model.dynamics_du(x, u, contacts) * dt
     if method == "Semi-implicit Euler":

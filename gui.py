@@ -1,8 +1,10 @@
-import math
+import queue
+import threading
 from dataclasses import replace
 
 import numpy as np
 import pygame
+import ui as ui_module
 
 from config import (
     AXIS_RANGES,
@@ -21,7 +23,6 @@ from config import (
     FEET_DISTANCE_BOUNDS,
     FEET_HEIGHT_BOUNDS,
     FEET_POSITION_BOUNDS,
-    FRICTION_COEFFICIENT_BOUNDS,
     GAIT_PERIODS,
     GRAVITY_BOUNDS,
     MASS_BOUNDS,
@@ -31,15 +32,14 @@ from config import (
     SENSITIVITY_VALUES,
     SIMULATION_SPEED_DEGREES,
     SIMULATION_SPEED_VALUES,
-    SWING_CLEARANCE_BOUNDS,
     TIME_STEPS,
     TOTAL_TIMES,
     default_leg_bounds,
 )
 from dynamics import INTEGRATION_METHODS, QuadrupedDynamics
-from math_utils import R_to_q, ZYX_to_R, q_to_R
+from math_utils import R_to_ZYX, R_to_q, ZYX_to_R, q_to_R
 from optimization import ConstraintSettings, LEG_LENGTH_MODES, ObjectiveSettings, TrajectoryOptimization, Waypoint
-from ui import Button, FieldSpec, FormOverlay, draw_text, ensure_fonts, FONT_SMALL, FONT_BIG
+from ui import Button, FieldSpec, FormOverlay, draw_text, ensure_fonts
 
 
 class QuadrupedRobotApi:
@@ -182,7 +182,11 @@ class QuadrupedRobotApi:
         self.buttons = []
         self.scroll_panel = 0
         self.gait_rects = []
+        self.gait_scroll = 0
         self.last_sim_ms = 0
+        self.optimization_pending = False
+        self.optimization_queue = queue.Queue()
+        self.optimization_thread = None
 
         self.create_workspace_points_links()
         self.reset_workspace()
@@ -274,7 +278,11 @@ class QuadrupedRobotApi:
         self.rotate_quadruped_matrix = np.eye(3)
         self.apply_workspace_transformation()
 
-    def calculate_draw_new_quadruped_model(self, event=None):
+    def calculate_draw_new_quadruped_model(self, event=None, previous_nominal_height=None):
+        new_nominal_height = self.feet_height + self.body_length_z / 2
+        if previous_nominal_height is None:
+            previous_nominal_height = new_nominal_height
+        height_shift = new_nominal_height - float(previous_nominal_height)
         for foot in range(self.feet_number):
             self.feet_pos[foot][0] = self.feet_pos[0][0] - (foot % 2) * self.feet_x_dist
             self.feet_pos[foot][1] = self.feet_pos[0][1] - (foot // 2) * self.feet_y_dist
@@ -284,8 +292,10 @@ class QuadrupedRobotApi:
             self.feet_pos[0][1] - self.feet_y_dist / 2,
             self.feet_pos[0][2] + self.feet_height + self.body_length_z / 2,
         ])
-        self.initial_com_position[2] = self.feet_height + self.body_length_z / 2
-        self.final_com_position[2] = self.initial_com_position[2]
+        # Move the reference body height with geometry changes while retaining
+        # each endpoint's user-selected offset from the nominal standing height.
+        self.initial_com_position[2] += height_shift
+        self.final_com_position[2] += height_shift
         self.legs_bounds = default_leg_bounds(self.feet_pos, self.center_of_mass, self.body_length_x, self.body_length_y, self.feet_height, self.body_length_z)
         self.create_workspace_points_links()
         self.apply_workspace_transformation()
@@ -295,9 +305,11 @@ class QuadrupedRobotApi:
         self._show_info("Model", self.status)
 
     def get_default_quadruped_robot_model(self):
+        previous_nominal_height = self.feet_height + self.body_length_z / 2
         self.mass = self.default_mass
         self.g = self.default_g
         self.I = np.copy(self.default_I)
+        self.inv_I = np.linalg.inv(self.I)
         self.feet_pos = np.copy(self.default_feet_pos)
         self.feet_height = self.default_feet_height
         self.feet_x_dist = self.default_feet_x_dist
@@ -305,7 +317,7 @@ class QuadrupedRobotApi:
         self.body_length_x = self.default_body_length_x
         self.body_length_y = self.default_body_length_y
         self.body_length_z = self.default_body_length_z
-        self.calculate_draw_new_quadruped_model()
+        self.calculate_draw_new_quadruped_model(previous_nominal_height=previous_nominal_height)
         self.status = "Default model restored."
 
     # ---------- UI helpers ----------
@@ -316,8 +328,26 @@ class QuadrupedRobotApi:
         self.status = f"{title}: {message}"
 
     def _open_form(self, title, fields, apply_fn):
+        self.dragging_rotate = False
+        self.dragging_pan = False
+
         def submit(values):
-            apply_fn(values)
+            submitted_overlay = self.overlay
+            try:
+                result = apply_fn(values)
+            except (ValueError, TypeError, np.linalg.LinAlgError, OverflowError) as exc:
+                if self.overlay is submitted_overlay:
+                    self.overlay.error = str(exc)
+                self.status = f"Invalid settings: {exc}"
+                return
+            # Some dialogs navigate to a second form (for example, the
+            # waypoint selector opening an editor).  Do not close that new
+            # form when the first form's submit callback returns.
+            if self.overlay is not submitted_overlay:
+                return
+            if result is False:
+                self.overlay.error = self.status or "The supplied values are not valid."
+                return
             self.overlay = None
         self.overlay = FormOverlay(title, fields, submit, lambda: setattr(self, "overlay", None))
         self.overlay.layout(self.screen.get_rect())
@@ -347,23 +377,53 @@ class QuadrupedRobotApi:
             FieldSpec("simulation_speed", "Simulation speed", "choice", self.simulation_speed, self.simulation_speed_values),
         ]
         def apply(v):
-            total_time = float(v["total_time"]); cycles_period = float(v["cycles_period"]); gaits_period = float(v["gaits_period"]); dt = float(v["dt"])
+            total_time = float(v["total_time"])
+            cycles_period = float(v["cycles_period"])
+            gaits_period = float(v["gaits_period"])
+            dt = float(v["dt"])
             if not np.isclose(total_time / cycles_period, round(total_time / cycles_period)):
-                self.status = "Total time must be multiple of cycle period."; return
+                self.status = "Total time must be a multiple of the cycle period."
+                return False
             if not np.isclose(cycles_period / gaits_period, round(cycles_period / gaits_period)):
-                self.status = "Cycle period must be multiple of gait period."; return
+                self.status = "Cycle period must be a multiple of gait period."
+                return False
             if not np.isclose(gaits_period / dt, round(gaits_period / dt)):
-                self.status = "Gait period must be multiple of dt."; return
+                self.status = "Gait period must be a multiple of dt."
+                return False
+
+            old_sequence = [row.copy() for row in self.gaits_sequence]
+            old_gaits_period = self.gaits_period
+            old_total_time = self.total_time
+            old_dt = self.dt
+            new_knot_count = int(round(total_time / dt)) + 1
+            remapped_waypoints = []
+            for waypoint in self.waypoints:
+                new_knot = int(round(waypoint.knot * old_dt / dt))
+                if new_knot >= new_knot_count:
+                    self.status = (
+                        f"Cannot shorten the simulation: waypoint at "
+                        f"{waypoint.knot * old_dt:.3g}s would be outside the new duration."
+                    )
+                    return False
+                remapped_waypoints.append(replace(waypoint, knot=new_knot))
+
             self.total_time, self.cycles_period, self.gaits_period, self.dt = total_time, cycles_period, gaits_period, dt
             self.integration_method = v["integration_method"]
             self.simulation_speed = float(v["simulation_speed"])
+            self.waypoints = remapped_waypoints
             self.current_total_time = self.total_time
             self.current_cycles_period = self.cycles_period
             self.current_gaits_period = self.gaits_period
-            self.cycles_number = int(self.total_time / self.cycles_period)
-            self.gaits_number = int(self.total_time / self.gaits_period)
-            self.make_gaits_sequence_grid()
+            self.cycles_number = int(round(self.total_time / self.cycles_period))
+            self.gaits_number = int(round(self.total_time / self.gaits_period))
+            self.make_gaits_sequence_grid(
+                preserve=True,
+                previous_sequence=old_sequence,
+                previous_gaits_period=old_gaits_period,
+                previous_total_time=old_total_time,
+            )
             self.status = "Simulation settings updated."
+            return True
         self._open_form("Simulation settings", fields, apply)
 
     def edit_model(self):
@@ -381,13 +441,14 @@ class QuadrupedRobotApi:
             FieldSpec("feet_y_dist", "Feet dist y (m)", "number", self.feet_y_dist, minimum=0.0),
         ]
         def apply(v):
+            previous_nominal_height = self.feet_height + self.body_length_z / 2
             self.mass = float(v["mass"]); self.g = float(v["g"])
             self.body_length_x = float(v["body_length_x"]); self.body_length_y = float(v["body_length_y"]); self.body_length_z = float(v["body_length_z"])
             self.feet_pos[0] = [float(v["lf_x"]), float(v["lf_y"]), float(v["lf_z"])]
             self.feet_height = float(v["feet_height"]); self.feet_x_dist = float(v["feet_x_dist"]); self.feet_y_dist = float(v["feet_y_dist"])
             self.body_length_x = max(self.body_length_x, self.feet_x_dist)
             self.body_length_y = max(self.body_length_y, self.feet_y_dist)
-            self.calculate_draw_new_quadruped_model()
+            self.calculate_draw_new_quadruped_model(previous_nominal_height=previous_nominal_height)
             self.status = "Model updated."
         self._open_form("Model settings", fields, apply)
 
@@ -397,9 +458,22 @@ class QuadrupedRobotApi:
             FieldSpec("iyy", "Iyy", "number", self.I[1,1]), FieldSpec("iyz", "Iyz", "number", self.I[1,2]), FieldSpec("izz", "Izz", "number", self.I[2,2]),
         ]
         def apply(v):
-            self.I = np.array([[v["ixx"], v["ixy"], v["ixz"]], [v["ixy"], v["iyy"], v["iyz"]], [v["ixz"], v["iyz"], v["izz"]]], dtype=float)
-            self.inv_I = np.linalg.inv(self.I)
+            candidate = np.array(
+                [[v["ixx"], v["ixy"], v["ixz"]],
+                 [v["ixy"], v["iyy"], v["iyz"]],
+                 [v["ixz"], v["iyz"], v["izz"]]],
+                dtype=float,
+            )
+            try:
+                np.linalg.cholesky(candidate)
+                candidate_inverse = np.linalg.inv(candidate)
+            except np.linalg.LinAlgError:
+                self.status = "Inertia tensor must be positive definite."
+                return False
+            self.I = candidate
+            self.inv_I = candidate_inverse
             self.status = "Inertia updated."
+            return True
         self._open_form("Inertia tensor", fields, apply)
 
     def edit_initial_state(self):
@@ -519,9 +593,9 @@ class QuadrupedRobotApi:
             FieldSpec("pos_y", "Pos y", "number", (self.initial_com_position[1] if wp is None or wp.position is None else wp.position[1])),
             FieldSpec("pos_z", "Pos z", "number", (self.initial_com_position[2] if wp is None or wp.position is None else wp.position[2])),
             FieldSpec("use_orientation", "Constrain orientation", "choice", "yes" if (wp and wp.orientation is not None) or wp is None else "no", ["yes", "no"]),
-            FieldSpec("yaw", "Yaw z (deg)", "number", 0.0),
-            FieldSpec("pitch", "Pitch y (deg)", "number", 0.0),
-            FieldSpec("roll", "Roll x (deg)", "number", 0.0),
+            FieldSpec("yaw", "Yaw z (deg)", "number", 0.0 if wp is None or wp.orientation is None else R_to_ZYX(q_to_R(wp.orientation))[0]),
+            FieldSpec("pitch", "Pitch y (deg)", "number", 0.0 if wp is None or wp.orientation is None else R_to_ZYX(q_to_R(wp.orientation))[1]),
+            FieldSpec("roll", "Roll x (deg)", "number", 0.0 if wp is None or wp.orientation is None else R_to_ZYX(q_to_R(wp.orientation))[2]),
             FieldSpec("use_linear_velocity", "Constrain linear velocity", "choice", "no" if wp is None or wp.linear_velocity is None else "yes", ["yes", "no"]),
             FieldSpec("vx", "Vel x", "number", 0.0 if wp is None or wp.linear_velocity is None else wp.linear_velocity[0]),
             FieldSpec("vy", "Vel y", "number", 0.0 if wp is None or wp.linear_velocity is None else wp.linear_velocity[1]),
@@ -556,16 +630,38 @@ class QuadrupedRobotApi:
         self._open_form("Waypoint" if index is None else f"Edit waypoint {index}", fields, apply)
 
     # ---------- gait grid ----------
-    def make_gaits_sequence_grid(self):
+    def make_gaits_sequence_grid(
+        self, preserve=False, previous_sequence=None, previous_gaits_period=None, previous_total_time=None
+    ):
         self.current_total_time = self.total_time
         self.current_cycles_period = self.cycles_period
         self.current_gaits_period = self.gaits_period
         current_gaits_number = max(1, int(round(self.current_total_time / self.current_gaits_period)))
         self.gaits_number = current_gaits_number
         self.cycles_number = max(1, int(round(self.current_total_time / self.current_cycles_period)))
-        self.gaits_sequence = [[False for _ in range(current_gaits_number)] for _ in range(self.feet_number)]
+
+        old_sequence = previous_sequence if previous_sequence is not None else self.gaits_sequence
+        old_period = previous_gaits_period if previous_gaits_period is not None else self.current_gaits_period
+        old_total = previous_total_time if previous_total_time is not None else self.current_total_time
+        new_sequence = [[False for _ in range(current_gaits_number)] for _ in range(self.feet_number)]
+        if preserve and old_sequence and old_period > 0.0:
+            for foot in range(min(self.feet_number, len(old_sequence))):
+                for gait in range(current_gaits_number):
+                    sample_time = (gait + 0.5) * self.current_gaits_period
+                    if sample_time >= old_total:
+                        continue
+                    old_index = int(sample_time / old_period)
+                    if old_index < len(old_sequence[foot]):
+                        new_sequence[foot][gait] = bool(old_sequence[foot][old_index])
+        self.gaits_sequence = new_sequence
+        self.chosen_cycle = min(max(0, self.chosen_cycle), self.cycles_number - 1)
         self.gait_rects = []
-        self.status = "New gait grid created."
+        if not preserve:
+            self.gait_scroll = 0
+            # Seed a usable contact schedule instead of starting with every
+            # foot in swing (which makes a stationary optimization infeasible).
+            self.apply_move_type_to_all_cycles()
+            self.status = f"New gait grid created with the {self.chosen_move_type} pattern."
 
     def toggle_gait(self, foot, gait):
         self.gaits_sequence[foot][gait] = not self.gaits_sequence[foot][gait]
@@ -590,9 +686,11 @@ class QuadrupedRobotApi:
 
     def apply_move_type_to_all_cycles(self):
         cycles_number = max(1, int(round(self.current_total_time / self.current_cycles_period)))
+        previous_cycle = self.chosen_cycle
         for cycle in range(cycles_number):
             self.chosen_cycle = cycle
             self.apply_move_type_to_cycle()
+        self.chosen_cycle = min(previous_cycle, cycles_number - 1)
         self.status = f"Applied {self.chosen_move_type} to all cycles."
 
     def clear_gaits(self):
@@ -605,84 +703,178 @@ class QuadrupedRobotApi:
     def _world_foot_positions(self, com_position, body_orientation):
         R = ZYX_to_R(body_orientation[0], body_orientation[1], body_orientation[2])
         foot_offsets = self.feet_pos - self.center_of_mass
-        return com_position.reshape(3) + (R @ foot_offsets.T).T
+        positions = com_position.reshape(3) + (R @ foot_offsets.T).T
+        # All nominal endpoint feet are placed on the ground plane. Leaving the
+        # rotated z-components here can conflict with the ground-contact bounds
+        # when the requested endpoint body orientation has pitch or roll.
+        positions[:, 2] = 0.0
+        return positions
 
     def run_optimization_simulation(self):
-        self.inv_I = np.linalg.inv(self.I)
-        initial_q_body = R_to_q(ZYX_to_R(self.initial_body_orientation[0], self.initial_body_orientation[1], self.initial_body_orientation[2]))
-        final_q_body = R_to_q(ZYX_to_R(self.final_body_orientation[0], self.final_body_orientation[1], self.final_body_orientation[2]))
-        initial_feet = self._world_foot_positions(self.initial_com_position, self.initial_body_orientation)
-        final_feet = self._world_foot_positions(self.final_com_position, self.final_body_orientation)
-        x0 = np.concatenate((self.initial_com_position, np.zeros(3), initial_q_body, np.zeros(3), initial_feet.ravel()))
-        x_target = np.concatenate((self.final_com_position, np.zeros(3), final_q_body, np.zeros(3), final_feet.ravel()))
-        self.visualize_quadruped_initial_state()
-
-        self.K = round(self.current_total_time / self.dt) + 1
-        self.feet_phases = np.zeros((self.feet_number, self.K), dtype=bool)
-        current_gaits_number = int(round(self.current_total_time / self.current_gaits_period))
-        time_steps_per_gait = int(round(self.current_gaits_period / self.dt))
-        for foot in range(self.feet_number):
-            for gait in range(current_gaits_number):
-                value = self.gaits_sequence[foot][gait] if gait < len(self.gaits_sequence[foot]) else False
-                for k in range(time_steps_per_gait):
-                    idx = gait * time_steps_per_gait + k
-                    if idx < self.K:
-                        self.feet_phases[foot][idx] = value
-        self.feet_phases[:, -1] = self.feet_phases[:, -2] if self.K > 1 else False
-
-        settings = ConstraintSettings(
-            mu=self.friction_coefficient,
-            leg_length_mode=self.leg_length_mode,
-            leg_top_points_reference=self.feet_pos + np.array([0.0, 0.0, self.feet_height]) - self.center_of_mass,
-            leg_length=self.feet_height,
-            max_body_tilt=self.max_body_tilt,
-            swing_clearance=self.swing_clearance,
-            leg_bounds=np.array(self.legs_bounds),
-            max_force=10 * self.mass * self.g,
-            fix_final_position=self.fix_final_position,
-            fix_final_orientation=self.fix_final_orientation,
-            fix_final_linear_velocity=self.fix_final_linear_velocity,
-            fix_final_angular_velocity=self.fix_final_angular_velocity,
-            fix_final_feet=self.fix_final_feet,
-        )
-        objective = ObjectiveSettings(
-            control_effort=self.objective_control_effort,
-            control_rate=self.objective_control_rate,
-            body_motion=self.objective_body_motion,
-            nominal_height=self.objective_nominal_height,
-            foot_clearance=self.objective_foot_clearance,
-            upright=self.objective_upright,
-            waypoint=self.objective_waypoint,
-        )
-        model = QuadrupedDynamics(self.mass, self.g, self.I, self.feet_number)
-        problem = TrajectoryOptimization(
-            model, x0, x_target, self.K, self.dt, self.feet_phases, settings,
-            integration_method=self.integration_method,
-            objective_settings=objective,
-            waypoints=self.waypoints,
-        )
-        self.status = "Solving optimization..."
-        self.draw_frame(); pygame.display.flip()
-        try:
-            xopt, info = problem.solve()
-        except Exception as exc:
-            self.status = f"Optimization error: {type(exc).__name__}: {exc}"
+        if self.optimization_pending:
+            self.status = "An optimization is already running."
             return
-        self.trajectory_states_list = [xopt[k * self.N : (k + 1) * self.N] for k in range(self.K)]
-        self.trajectory_control_inputs_list = [xopt[self.K * self.N + k * self.M : self.K * self.N + (k + 1) * self.M] for k in range(self.K - 1)]
-        self.quadruped_traj_com_locations = []
-        self.quadruped_traj_body_orientations = []
-        self.quadruped_traj_feet_positions = []
-        for state in self.trajectory_states_list:
-            self.quadruped_traj_com_locations.append(state[: self.body_position_dim])
-            self.quadruped_traj_body_orientations.append(state[self.body_com_dim : self.body_com_dim + 4])
-            self.quadruped_traj_feet_positions.append(state[self.body_state_dim : self.N])
+        if self.K > 0 and self.simulation_is_running:
+            self.simulation_is_running = False
+
+        try:
+            self.inv_I = np.linalg.inv(self.I)
+            initial_q_body = R_to_q(
+                ZYX_to_R(*self.initial_body_orientation)
+            )
+            final_q_body = R_to_q(
+                ZYX_to_R(*self.final_body_orientation)
+            )
+            initial_feet = self._world_foot_positions(
+                self.initial_com_position, self.initial_body_orientation
+            )
+            final_feet = self._world_foot_positions(
+                self.final_com_position, self.final_body_orientation
+            )
+            x0 = np.concatenate((
+                self.initial_com_position, np.zeros(3), initial_q_body,
+                np.zeros(3), initial_feet.ravel(),
+            ))
+            x_target = np.concatenate((
+                self.final_com_position, np.zeros(3), final_q_body,
+                np.zeros(3), final_feet.ravel(),
+            ))
+
+            knot_count = int(round(self.current_total_time / self.dt)) + 1
+            phases = np.zeros((self.feet_number, knot_count), dtype=bool)
+            current_gaits_number = int(round(self.current_total_time / self.current_gaits_period))
+            time_steps_per_gait = int(round(self.current_gaits_period / self.dt))
+            for foot in range(self.feet_number):
+                for gait in range(current_gaits_number):
+                    value = self.gaits_sequence[foot][gait] if gait < len(self.gaits_sequence[foot]) else False
+                    start_index = gait * time_steps_per_gait
+                    stop_index = min(knot_count, start_index + time_steps_per_gait)
+                    phases[foot, start_index:stop_index] = value
+            if knot_count > 1:
+                phases[:, -1] = phases[:, -2]
+
+            settings = ConstraintSettings(
+                mu=self.friction_coefficient,
+                leg_length_mode=self.leg_length_mode,
+                leg_top_points_reference=self.feet_pos + np.array([0.0, 0.0, self.feet_height]) - self.center_of_mass,
+                leg_length=self.feet_height,
+                max_body_tilt=self.max_body_tilt,
+                swing_clearance=self.swing_clearance,
+                leg_bounds=np.array(self.legs_bounds),
+                max_force=10 * self.mass * self.g,
+                fix_final_position=self.fix_final_position,
+                fix_final_orientation=self.fix_final_orientation,
+                fix_final_linear_velocity=self.fix_final_linear_velocity,
+                fix_final_angular_velocity=self.fix_final_angular_velocity,
+                fix_final_feet=self.fix_final_feet,
+            )
+            objective = ObjectiveSettings(
+                control_effort=self.objective_control_effort,
+                control_rate=self.objective_control_rate,
+                body_motion=self.objective_body_motion,
+                nominal_height=self.objective_nominal_height,
+                foot_clearance=self.objective_foot_clearance,
+                upright=self.objective_upright,
+                waypoint=self.objective_waypoint,
+            )
+            model = QuadrupedDynamics(self.mass, self.g, self.I, self.feet_number)
+            problem = TrajectoryOptimization(
+                model, x0, x_target, knot_count, self.dt, phases, settings,
+                integration_method=self.integration_method,
+                objective_settings=objective,
+                waypoints=self.waypoints,
+            )
+        except Exception as exc:
+            self.status = f"Could not prepare optimization: {type(exc).__name__}: {exc}"
+            return
+
+        self.K = knot_count
+        self.feet_phases = phases
+        self.visualize_quadruped_initial_state()
+        self.optimization_pending = True
+        self.status = "Solving optimization in background..."
+
+        def solve_in_background(optimization_problem):
+            try:
+                result, info = optimization_problem.solve()
+                result = np.asarray(result, dtype=float)
+            except Exception as exc:
+                self.optimization_queue.put(("error", type(exc).__name__, str(exc)))
+            else:
+                self.optimization_queue.put((
+                    "success", result, info,
+                    optimization_problem.K, optimization_problem.N, optimization_problem.M,
+                ))
+
+        self.optimization_thread = threading.Thread(
+            target=solve_in_background,
+            args=(problem,),
+            name="quadruped-optimizer",
+            daemon=True,
+        )
+        self.optimization_thread.start()
+        self._build_buttons()
+
+    def _poll_optimization_results(self):
+        try:
+            result = self.optimization_queue.get_nowait()
+        except queue.Empty:
+            return
+
+        self.optimization_pending = False
+        self.optimization_thread = None
+        if result[0] == "error":
+            _, error_type, message = result
+            self.status = f"Optimization error: {error_type}: {message}"
+            self._build_buttons()
+            return
+
+        _, xopt, info, knot_count, state_dim, control_dim = result
+        expected_size = knot_count * state_dim + (knot_count - 1) * control_dim
+        if xopt.ndim != 1 or xopt.size != expected_size or not np.all(np.isfinite(xopt)):
+            self.status = "Optimization error: solver returned an invalid trajectory."
+            self._build_buttons()
+            return
+
+        # IPOPT may return a finite iterate even when it detected infeasibility,
+        # exhausted its iteration budget, or otherwise failed. Do not silently
+        # present such an iterate as a successful simulated trajectory.
+        status = info.get("status", -1) if isinstance(info, dict) else -1
+        status_message = info.get("status_msg", "") if isinstance(info, dict) else ""
+        if status not in (0, 1, 6):
+            detail = f" {status_message}" if status_message else ""
+            self.status = f"Optimization did not produce an accepted solution (status={status}).{detail}"
+            self._build_buttons()
+            return
+
+        self.K = knot_count
+        self.N = state_dim
+        self.M = control_dim
+        self.trajectory_states_list = [
+            xopt[k * state_dim:(k + 1) * state_dim].copy()
+            for k in range(knot_count)
+        ]
+        control_offset = knot_count * state_dim
+        self.trajectory_control_inputs_list = [
+            xopt[control_offset + k * control_dim:control_offset + (k + 1) * control_dim].copy()
+            for k in range(knot_count - 1)
+        ]
+        self.quadruped_traj_com_locations = [
+            state[:self.body_position_dim].copy() for state in self.trajectory_states_list
+        ]
+        self.quadruped_traj_body_orientations = [
+            state[self.body_com_dim:self.body_com_dim + 4].copy()
+            for state in self.trajectory_states_list
+        ]
+        self.quadruped_traj_feet_positions = [
+            state[self.body_state_dim:state_dim].copy()
+            for state in self.trajectory_states_list
+        ]
         self.trajectory_steps_counter = 0
-        status = info.get("status", -1)
-        msg = info.get("status_msg", "")
-        self.status = f"Optimization status={status} {msg}".strip()
+        self.status = f"Optimization status={status} {status_message}".strip()
         self.simulation_is_running = True
         self.last_sim_ms = pygame.time.get_ticks()
+        self._build_buttons()
 
     def visualize_quadruped_initial_state(self):
         self.simulation_is_running = False
@@ -706,10 +898,28 @@ class QuadrupedRobotApi:
     def layout(self):
         w, h = self.screen.get_size()
         panel_w = max(420, min(560, int(w * 0.36)))
-        self.viewport = pygame.Rect(16, 56, max(320, w - panel_w - 48), max(260, h - 240))
-        self.panel = pygame.Rect(self.viewport.right + 16, 56, panel_w, max(260, h - 240))
-        self.gait_area = pygame.Rect(16, self.viewport.bottom + 16, w - 32, h - self.viewport.bottom - 32)
+        # Reserve a dedicated status strip below the gait editor. Without this,
+        # the grid background was painted over the status message every frame.
+        content_height = max(260, h - 260)
+        self.viewport = pygame.Rect(16, 56, max(320, w - panel_w - 48), content_height)
+        self.panel = pygame.Rect(self.viewport.right + 16, 56, panel_w, content_height)
+        self.gait_area = pygame.Rect(16, self.viewport.bottom + 16, max(1, w - 32), max(1, h - self.viewport.bottom - 64))
+        self.status_bar = pygame.Rect(0, max(0, h - 36), w, min(36, h))
+        self.scroll_panel = max(0, min(self.scroll_panel, self._panel_max_scroll()))
         self._build_buttons()
+
+    def _panel_button_clip(self):
+        return pygame.Rect(
+            self.panel.x + 4,
+            self.panel.y + 42,
+            max(1, self.panel.w - 8),
+            max(1, self.panel.h - 42 - 92),
+        )
+
+    def _panel_max_scroll(self):
+        content_height = getattr(self, "panel_content_h", 0)
+        available_height = max(1, self.panel.h - 42 - 92)
+        return max(0, content_height - available_height)
 
     def _build_buttons(self):
         x = self.panel.x + 10
@@ -739,6 +949,7 @@ class QuadrupedRobotApi:
             rect = pygame.Rect(x + col * (w + 10), y + row * (h + 8), w, h)
             self.buttons.append(Button(rect, text, action))
         self.panel_content_h = ((len(defs) + 1) // 2) * (h + 8) + 20
+        self.scroll_panel = max(0, min(self.scroll_panel, self._panel_max_scroll()))
 
     def cycle_move_type(self):
         i = self.move_types_list.index(self.chosen_move_type)
@@ -753,18 +964,25 @@ class QuadrupedRobotApi:
 
     def draw_frame(self):
         self.screen.fill((18, 20, 26))
-        draw_text(self.screen, f"Quadruped robot API {self.instance + 1}", (16, 14), (255, 220, 120), FONT_BIG)
-        draw_text(self.screen, self.status, (16, self.screen.get_height() - 24), (180, 220, 180), FONT_SMALL)
+        draw_text(self.screen, f"Quadruped robot API {self.instance + 1}", (16, 14), (255, 220, 120), ui_module.FONT_BIG)
         self._draw_viewport()
         self._draw_panel()
         self._draw_gait_grid()
+        pygame.draw.rect(self.screen, (24, 27, 34), self.status_bar)
+        old_clip = self.screen.get_clip()
+        self.screen.set_clip(self.status_bar)
+        draw_text(self.screen, self.status, (16, self.status_bar.y + 9), (180, 220, 180), ui_module.FONT_SMALL)
+        self.screen.set_clip(old_clip)
         if self.overlay:
             self.overlay.draw(self.screen)
 
     def _draw_viewport(self):
         pygame.draw.rect(self.screen, (34, 36, 42), self.viewport, border_radius=8)
         pygame.draw.rect(self.screen, (90, 95, 110), self.viewport, 1, border_radius=8)
+        old_clip = self.screen.get_clip()
+        self.screen.set_clip(self.viewport)
         if not hasattr(self, "canvas_points"):
+            self.screen.set_clip(old_clip)
             return
         # terrain
         if self.axis_terrain_enable:
@@ -776,7 +994,7 @@ class QuadrupedRobotApi:
             for idx, color, label in [(1, (220, 80, 80), "x"), (2, (80, 220, 120), "y"), (3, (90, 150, 255), "z")]:
                 p = self.canvas_points[idx]
                 pygame.draw.line(self.screen, color, (origin[0], origin[1]), (p[0], p[1]), 2)
-                draw_text(self.screen, label, (p[0] + 4, p[1] - 8), color, FONT_SMALL)
+                draw_text(self.screen, label, (p[0] + 4, p[1] - 8), color, ui_module.FONT_SMALL)
         # robot links
         if self.quadruped_robot_enable:
             for point in range(len(self.points_links)):
@@ -797,67 +1015,91 @@ class QuadrupedRobotApi:
                     color = (40, 220, 120) if i == len(self.canvas_points) - 1 else (240, 240, 240)
                     pygame.draw.circle(self.screen, color, (int(p[0]), int(p[1])), 4)
         # hint
-        draw_text(self.screen, "LMB rotate, RMB pan, wheel zoom, R reset", (self.viewport.x + 8, self.viewport.y + 8), (180, 180, 180), FONT_SMALL)
+        draw_text(self.screen, "LMB rotate, RMB pan, wheel zoom, R reset", (self.viewport.x + 8, self.viewport.y + 8), (180, 180, 180), ui_module.FONT_SMALL)
+        self.screen.set_clip(old_clip)
 
     def _draw_panel(self):
         pygame.draw.rect(self.screen, (30, 33, 40), self.panel, border_radius=8)
         pygame.draw.rect(self.screen, (90, 95, 110), self.panel, 1, border_radius=8)
-        draw_text(self.screen, "Controls", (self.panel.x + 10, self.panel.y + 8), (255, 220, 120), FONT_BIG)
+        draw_text(self.screen, "Controls", (self.panel.x + 10, self.panel.y + 8), (255, 220, 120), ui_module.FONT_BIG)
         info_y = self.panel.y + 42
         # draw buttons with clipping
         old_clip = self.screen.get_clip()
-        self.screen.set_clip(self.panel.inflate(-8, -70))
+        self.screen.set_clip(self._panel_button_clip())
+        mouse_position = pygame.mouse.get_pos()
         for b in self.buttons:
             # offset by header
             b.rect.y += 36
+            b.hover = b.rect.collidepoint(mouse_position)
             b.draw(self.screen)
             b.rect.y -= 36
         self.screen.set_clip(old_clip)
         # status box
         lines = [
-            f"dt={self.dt} T={self.total_time}s cycle={self.cycles_period}s gait={self.gaits_period}s",
-            f"integrator={self.integration_method} speed={self.simulation_speed} leg={self.leg_length_mode}",
-            f"mu={self.friction_coefficient:.2f} tilt={self.max_body_tilt if self.max_body_tilt is not None else 'off'} clear={self.swing_clearance:.2f} waypoints={len(self.waypoints)}",
-            f"cycle sel={self.chosen_cycle+1}/{max(1,int(round(self.current_total_time/self.current_cycles_period)))} move={self.chosen_move_type}",
+            f"dt={self.dt:g}s | T={self.total_time:g}s | gait={self.gaits_period:g}s",
+            f"{self.integration_method} | speed={self.simulation_speed:g} | legs={self.leg_length_mode}",
+            f"mu={self.friction_coefficient:.2f} | tilt={self.max_body_tilt if self.max_body_tilt is not None else 'off'} | clear={self.swing_clearance:.2f}",
+            f"waypoints={len(self.waypoints)} | cycle={self.chosen_cycle+1}/{max(1,int(round(self.current_total_time/self.current_cycles_period)))} | {self.chosen_move_type}",
         ]
-        y = self.panel.bottom - 86
+        y = self.panel.bottom - 82
         for line in lines:
-            draw_text(self.screen, line, (self.panel.x + 10, y), (200, 210, 220), FONT_SMALL)
+            draw_text(self.screen, line, (self.panel.x + 10, y), (200, 210, 220), ui_module.FONT_SMALL)
             y += 18
 
     def _draw_gait_grid(self):
         pygame.draw.rect(self.screen, (28, 31, 38), self.gait_area, border_radius=8)
         pygame.draw.rect(self.screen, (90, 95, 110), self.gait_area, 1, border_radius=8)
-        draw_text(self.screen, "Gait schedule (click cells to toggle contact). Colors: LF blue, LH green, RF orange, RH purple.", (self.gait_area.x + 10, self.gait_area.y + 8), (230, 230, 230), FONT_SMALL)
         grid = pygame.Rect(self.gait_area.x + 90, self.gait_area.y + 34, self.gait_area.w - 110, self.gait_area.h - 44)
         rows = self.feet_number
-        cols = max(1, len(self.gaits_sequence[0]) if self.gaits_sequence else 1)
-        cell_w = grid.w / cols
+        total_cols = max(1, len(self.gaits_sequence[0]) if self.gaits_sequence else 1)
+        # Keep cells large enough to click. Long schedules are horizontally
+        # scrollable with the mouse wheel while the pointer is over this grid.
+        visible_cols = min(total_cols, max(1, int(grid.w // 12)))
+        max_scroll = max(0, total_cols - visible_cols)
+        self.gait_scroll = max(0, min(int(self.gait_scroll), max_scroll))
+        first_col = self.gait_scroll
+        last_col = min(total_cols, first_col + visible_cols)
+        shown_cols = max(1, last_col - first_col)
+        draw_text(
+            self.screen,
+            f"Gait schedule · wheel to scroll ({first_col + 1}-{last_col}/{total_cols}). LF blue, LH green, RF orange, RH purple",
+            (self.gait_area.x + 10, self.gait_area.y + 8),
+            (230, 230, 230),
+            ui_module.FONT_SMALL,
+        )
+        cell_w = grid.w / shown_cols
         cell_h = grid.h / rows
         labels = ["LF", "LH", "RF", "RH"]
         colors = [(70, 130, 255), (80, 200, 120), (255, 170, 70), (190, 120, 255)]
+        old_clip = self.screen.get_clip()
+        self.screen.set_clip(self.gait_area)
         self.gait_rects = []
         for r in range(rows):
-            draw_text(self.screen, labels[r], (self.gait_area.x + 24, grid.y + r * cell_h + cell_h / 2 - 8), colors[r], FONT_SMALL)
-            for c in range(cols):
-                rect = pygame.Rect(grid.x + c * cell_w, grid.y + r * cell_h, cell_w - 2, cell_h - 2)
-                active = self.gaits_sequence[r][c]
+            draw_text(self.screen, labels[r], (self.gait_area.x + 24, grid.y + r * cell_h + cell_h / 2 - 8), colors[r], ui_module.FONT_SMALL)
+            for display_col, gait_index in enumerate(range(first_col, last_col)):
+                rect = pygame.Rect(grid.x + display_col * cell_w, grid.y + r * cell_h, max(1, cell_w - 2), max(1, cell_h - 2))
+                active = self.gaits_sequence[r][gait_index]
                 color = colors[r] if active else (50, 54, 64)
                 pygame.draw.rect(self.screen, color, rect, border_radius=3)
-                self.gait_rects.append((rect, r, c))
-        # cycle separators
+                self.gait_rects.append((rect, r, gait_index))
+        self.screen.set_clip(old_clip)
+
         cycles_number = max(1, int(round(self.current_total_time / self.current_cycles_period)))
-        gaits_per_cycle = max(1, cols // cycles_number)
-        for i in range(1, cycles_number):
-            x = grid.x + i * gaits_per_cycle * cell_w
-            pygame.draw.line(self.screen, (240, 240, 240), (x, grid.y), (x, grid.bottom), 1)
+        gaits_per_cycle = max(1, total_cols // cycles_number)
+        for cycle_boundary in range(1, cycles_number):
+            boundary_col = cycle_boundary * gaits_per_cycle
+            if first_col < boundary_col < last_col:
+                x = grid.x + (boundary_col - first_col) * cell_w
+                pygame.draw.line(self.screen, (240, 240, 240), (x, grid.y), (x, grid.bottom), 1)
 
     def handle_event(self, event):
         if event.type == pygame.QUIT:
             self.running = False
             return
         if event.type == pygame.VIDEORESIZE:
-            self.screen = pygame.display.set_mode((event.w, event.h), pygame.RESIZABLE)
+            width = max(800, int(event.w))
+            height = max(600, int(event.h))
+            self.screen = pygame.display.set_mode((width, height), pygame.RESIZABLE)
             self.layout()
             if self.overlay:
                 self.overlay.layout(self.screen.get_rect())
@@ -881,10 +1123,17 @@ class QuadrupedRobotApi:
             return
 
         if event.type == pygame.MOUSEWHEEL:
-            if self.panel.collidepoint(pygame.mouse.get_pos()):
-                self.scroll_panel = max(0, min(max(0, self.panel_content_h - self.panel.h + 100), self.scroll_panel - event.y * 30))
+            mouse_position = pygame.mouse.get_pos()
+            if self._panel_button_clip().collidepoint(mouse_position):
+                self.scroll_panel = max(0, min(self._panel_max_scroll(), self.scroll_panel - event.y * 30))
                 self._build_buttons()
-            elif self.viewport.collidepoint(pygame.mouse.get_pos()):
+            elif self.gait_area.collidepoint(mouse_position):
+                grid_width = max(1, self.gait_area.w - 110)
+                total_cols = max(1, len(self.gaits_sequence[0]) if self.gaits_sequence else 1)
+                visible_cols = min(total_cols, max(1, int(grid_width // 12)))
+                step = max(1, visible_cols // 4)
+                self.gait_scroll = max(0, min(total_cols - visible_cols, self.gait_scroll - event.y * step))
+            elif self.viewport.collidepoint(mouse_position):
                 if event.y > 0 and self.scale_parameter <= 15.0:
                     self.scale_parameter += self.workspace_sensitivity / 5.0
                 elif event.y < 0 and self.scale_parameter >= 0.2:
@@ -898,15 +1147,21 @@ class QuadrupedRobotApi:
                 for b in self.buttons:
                     # compare with shifted draw rect
                     rect = b.rect.move(0, 36)
-                    if rect.collidepoint(event.pos) and self.panel.inflate(-8, -8).collidepoint(event.pos):
+                    if rect.collidepoint(event.pos) and self._panel_button_clip().collidepoint(event.pos):
+                        if self.optimization_pending and b.text not in {
+                            "View", "Reset view", "Toggle terrain", "Toggle robot", "Toggle points", "Model info"
+                        }:
+                            self.status = "Controls are locked while optimization is running."
+                            return
                         b.action()
                         self._build_buttons()
                         return
                 # gait grid
-                for rect, r, c in self.gait_rects:
-                    if rect.collidepoint(event.pos):
-                        self.toggle_gait(r, c)
-                        return
+                if not self.optimization_pending:
+                    for rect, r, c in self.gait_rects:
+                        if rect.collidepoint(event.pos):
+                            self.toggle_gait(r, c)
+                            return
                 if self.viewport.collidepoint(event.pos):
                     self.dragging_rotate = True
                     self.last_mouse = event.pos
@@ -938,13 +1193,14 @@ class QuadrupedRobotApi:
                 self.apply_workspace_transformation()
             elif self.dragging_pan:
                 dx = event.pos[0] - self.last_mouse[0]
-                dy = event.pos[1] - self.last_mouse[1]
+                dy = -event.pos[1] + self.last_mouse[1]
                 self.y_cor_workspace_center += 2 * self.workspace_sensitivity * dx
                 self.z_cor_workspace_center += 2 * self.workspace_sensitivity * dy
                 self.last_mouse = event.pos
                 self.apply_workspace_transformation()
 
     def update_simulation(self):
+        self._poll_optimization_results()
         if not self.simulation_is_running or self.K <= 0:
             return
         now = pygame.time.get_ticks()

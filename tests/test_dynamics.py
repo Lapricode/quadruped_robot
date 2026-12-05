@@ -1,70 +1,58 @@
 import numpy as np
+import pytest
 
-from dynamics import INTEGRATION_METHODS, QuadrupedDynamics
-from math_utils import dRt_dq, q_to_R
-
-
-def make_model():
-    inertia = np.diag([0.9, 1.8, 2.0])
-    return QuadrupedDynamics(30.0, 9.81, inertia)
+from dynamics import INTEGRATION_METHODS
 
 
-def make_state(rng):
-    x = rng.normal(size=25)
-    q = x[6:10]
-    x[6:10] = q / np.linalg.norm(q)
-    return x
+CONTACTS = np.array([True, False, True, True])
 
 
-def test_quaternion_derivative_matches_finite_difference():
-    rng = np.random.default_rng(4)
-    q = rng.normal(size=4)
-    q /= np.linalg.norm(q)
-    t = rng.normal(size=3)
-    analytic = dRt_dq(q, t)
-    numeric = np.zeros((3, 4))
-    epsilon = 1e-6
-    for column in range(4):
-        step = np.zeros(4)
-        step[column] = epsilon
-        numeric[:, column] = (q_to_R(q + step) @ t - q_to_R(q - step) @ t) / (2 * epsilon)
-    assert np.allclose(analytic, numeric, rtol=1e-5, atol=1e-7)
+def test_dynamics_state_jacobian(model, state, fd_jacobian):
+    rng = np.random.default_rng(23)
+    control = rng.normal(size=model.M)
+    numeric = fd_jacobian(lambda x: model.dynamics(x, control, CONTACTS), state)
+    analytic = model.dynamics_dx(state, control, CONTACTS)
+    np.testing.assert_allclose(analytic, numeric, atol=2e-7, rtol=2e-7)
 
 
-def test_integrator_jacobians_match_finite_difference():
-    rng = np.random.default_rng(12)
-    model = make_model()
-    x = make_state(rng)
-    u = rng.normal(size=model.M)
-    contacts = np.array([True, False, True, False])
-    dt = 0.05
-    for method in INTEGRATION_METHODS:
-        A, B = model.integrate_jacobians(x, u, contacts, dt, method)
-        numeric_x = np.zeros_like(A)
-        numeric_u = np.zeros_like(B)
-        epsilon = 1e-6
-        for column in range(model.N):
-            step = np.zeros(model.N)
-            step[column] = epsilon
-            numeric_x[:, column] = (model.integrate(x + step, u, contacts, dt, method) - model.integrate(x - step, u, contacts, dt, method)) / (2 * epsilon)
-        for column in range(model.M):
-            step = np.zeros(model.M)
-            step[column] = epsilon
-            numeric_u[:, column] = (model.integrate(x, u + step, contacts, dt, method) - model.integrate(x, u - step, contacts, dt, method)) / (2 * epsilon)
-        assert np.allclose(A, numeric_x, rtol=2e-5, atol=1e-7), method
-        assert np.allclose(B, numeric_u, rtol=2e-5, atol=1e-7), method
+def test_dynamics_control_jacobian(model, state, fd_jacobian):
+    rng = np.random.default_rng(24)
+    control = rng.normal(size=model.M)
+    numeric = fd_jacobian(lambda u: model.dynamics(state, u, CONTACTS), control)
+    analytic = model.dynamics_du(state, control, CONTACTS)
+    np.testing.assert_allclose(analytic, numeric, atol=2e-7, rtol=2e-7)
 
 
-def test_semi_implicit_euler_updates_velocity_before_position():
-    model = make_model()
-    x = np.zeros(model.N)
-    x[6] = 1.0
-    x[:3] = [1.0, 2.0, 3.0]
-    u = np.zeros(model.M)
-    contacts = np.ones(model.feet_number, dtype=bool)
-    dt = 0.1
-    result = model.integrate(x, u, contacts, dt, "Semi-implicit Euler")
-    acceleration = model.dynamics(x, u, contacts)[3:6]
-    velocity = x[3:6] + dt * acceleration
-    assert np.allclose(result[3:6], velocity)
-    assert np.allclose(result[:3], x[:3] + dt * velocity)
+@pytest.mark.parametrize("method", INTEGRATION_METHODS)
+def test_integrator_jacobians(model, state, fd_jacobian, method):
+    rng = np.random.default_rng(25)
+    control = rng.normal(scale=0.4, size=model.M)
+    dt = 0.04
+    numeric_x = fd_jacobian(lambda x: model.integrate(x, control, CONTACTS, dt, method), state)
+    numeric_u = fd_jacobian(lambda u: model.integrate(state, u, CONTACTS, dt, method), control)
+    analytic_x, analytic_u = model.integrate_jacobians(state, control, CONTACTS, dt, method)
+    np.testing.assert_allclose(analytic_x, numeric_x, atol=3e-7, rtol=3e-7)
+    np.testing.assert_allclose(analytic_u, numeric_u, atol=3e-7, rtol=3e-7)
+
+
+def test_force_mask_does_not_mutate_input_and_accepts_column_contacts(model):
+    control = np.arange(model.M, dtype=float)
+    original = control.copy()
+    model.effective_forces(control, CONTACTS)
+    np.testing.assert_array_equal(control, original)
+    derivative = model.dynamics_du(np.r_[np.zeros(6), [1.0, 0.0, 0.0, 0.0], np.zeros(3), np.zeros(12)], control, CONTACTS[:, None])
+    assert derivative.shape == (model.body_state_dim, model.M)
+
+
+def test_model_rejects_invalid_physical_parameters():
+    from dynamics import QuadrupedDynamics
+
+    with pytest.raises(ValueError, match="mass"):
+        QuadrupedDynamics(0.0, 9.81, np.eye(3))
+    with pytest.raises(ValueError, match="positive definite"):
+        QuadrupedDynamics(1.0, 9.81, np.diag([1.0, 1.0, -1.0]))
+
+
+def test_integrator_rejects_invalid_step(model, state):
+    with pytest.raises(ValueError, match="dt"):
+        model.integrate(state, np.zeros(model.M), CONTACTS, 0.0, "Euler")

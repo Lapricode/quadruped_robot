@@ -1,3 +1,5 @@
+import math
+
 import tkinter as tk
 import tkinter.messagebox as ms
 from tkinter import ttk
@@ -38,6 +40,13 @@ def validate_parameters(fields, values, validate=None):
             value = field.get("kind", float)(raw_value)
         except (TypeError, ValueError):
             errors.append(f"{label}: enter a valid number.")
+            continue
+        try:
+            finite = math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            finite = False
+        if not finite:
+            errors.append(f"{label}: enter a finite number.")
             continue
         minimum = field.get("minimum")
         maximum = field.get("maximum")

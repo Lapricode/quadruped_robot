@@ -1,12 +1,9 @@
 import tkinter as tk
-import tkinter.ttk as ttk
 import tkinter.simpledialog as sd
 import tkinter.messagebox as ms
 import numpy as np
-import cyipopt
+from math_utils import R_to_q as _shared_R_to_q, ZYX_to_R as _shared_ZYX_to_R
 import sys
-import random
-import time
 
 # this class creates instances of the API/GUI of the quadruped robot
 class quadruped_robot_api():
@@ -673,10 +670,21 @@ format(self.mass, self.g, self.center_of_mass, self.body_length_x, self.body_len
                         self.gaits_sequence[foot][current_cycle * gaits_number_per_cycle + gait].press_button()
     def apply_move_type_to_all_cycles(self, event = None):  # apply the chosen move type to all the cycles
         current_cycles_number = int(self.current_total_time / self.current_cycles_period)
+        previous_selection = (self.chosen_cycle_tens, self.chosen_cycle_units)
         for cycle in range(current_cycles_number):
-            self.chosen_cycle_tens = cycle // 10; self.chosen_cycle_units = cycle % 10
+            # The selector displays a one-based cycle number as two decimal
+            # digits, while apply_move_type_to_cycle converts it to zero-based.
+            cycle_number = cycle + 1
+            self.chosen_cycle_tens = cycle_number // 10
+            self.chosen_cycle_units = cycle_number % 10
             self.change_chosen_cycle_tens_button.configure(text = self.chosen_cycle_tens); self.change_chosen_cycle_units_button.configure(text = self.chosen_cycle_units)
             self.apply_move_type_to_cycle()
+        selected_number = 10 * previous_selection[0] + previous_selection[1]
+        if not 1 <= selected_number <= current_cycles_number:
+            self.chosen_cycle_tens, self.chosen_cycle_units = 0, 1
+        else:
+            self.chosen_cycle_tens, self.chosen_cycle_units = previous_selection
+        self.change_chosen_cycle_tens_button.configure(text = self.chosen_cycle_tens); self.change_chosen_cycle_units_button.configure(text = self.chosen_cycle_units)
     def alternate_matrix_elements(self, matrix, index_element):  # alternate the parametres that are inside the matrix based on the current index_element
         return (matrix[1:] + [matrix[0]])[matrix.index(index_element)]
 
@@ -742,6 +750,24 @@ format(self.mass, self.g, self.center_of_mass, self.body_length_x, self.body_len
 
     def run_optimization_simulation(self, event = None):  # run the simulation and calculate the optimal trajectory for the quadruped robot
         if ms.askyesno("Run optimization/simulation", "Are you sure you want to run the optimization procedure?"):
+            try:
+                import cyipopt
+            except ImportError:
+                ms.showerror(
+                    "Missing dependency",
+                    "The legacy Tkinter optimizer requires cyipopt and a working IPOPT installation."
+                )
+                return
+            inertia = np.asarray(self.I, dtype=float)
+            if inertia.shape != (3, 3) or not np.all(np.isfinite(inertia)) or not np.allclose(inertia, inertia.T, rtol=1e-9, atol=1e-12):
+                ms.showerror("Invalid inertia", "The inertia tensor must be a finite, symmetric 3x3 matrix.")
+                return
+            try:
+                np.linalg.cholesky(inertia)
+            except np.linalg.LinAlgError:
+                ms.showerror("Invalid inertia", "The inertia tensor must be positive definite.")
+                return
+            self.I = inertia
             self.inv_I = np.linalg.inv(self.I)
             # calculate the initial x0 and the target x_target states
             initial_R_body = ZYX_to_R(self.initial_body_orientation[0], self.initial_body_orientation[1], self.initial_body_orientation[2])  # the initial rotation matrix of the quadruped robot's body
@@ -1145,7 +1171,7 @@ class gait_button():
                 self.grid_background.itemconfigure(self.button, fill = gait_button.unpress_colors[self.gait_cycle_index % 2])
             elif self.control_highlight == 1:
                 self.grid_background.itemconfigure(self.button, fill = gait_button.press_colors[self.gait_foot_index])
-        except:
+        except tk.TclError:
             pass
     def press_button(self, event = None):  # press the gait button (meaning contact) or unpress it (meaning swing) based on the current gait button pressing state
         if self.gait_button_is_pressed:
@@ -1196,19 +1222,13 @@ def q_to_R(q):  # convert the quaternion q to the corresponding rotation matrix 
 def q_to_R_2(q):  # convert the quaternion q to the corresponding rotation matrix R
     H = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
     return H.T @ L_matrix(q) @ R_matrix(q).T @ H  # return the 3x3 rotation matrix
-def R_to_q(R):  # convert the rotation matrix R to the corresponding quaternion q
-    r00 = R[0, 0]; r01 = R[0, 1]; r02 = R[0, 2]; r10 = R[1, 0]; r11 = R[1, 1]; r12 = R[1, 2]; r20 = R[2, 0]; r21 = R[2, 1]; r22 = R[2, 2]  # extract the elements of the rotation matrix R
-    s = 1/2 * np.sqrt(1 + r00 + r11 + r22)  # the scalar part of the quaternion q
-    v1 = (r21 - r12) / (4 * s)  # the first element of the vector part of the quaternion q
-    v2 = (r02 - r20) / (4 * s)  # the second element of the vector part of the quaternion q
-    v3 = (r10 - r01) / (4 * s)  # the third element of the vector part of the quaternion q
-    return np.array([s, v1, v2, v3])  # return the quaternion q
-def ZYX_to_R(z, y, x):  # convert the ZYX Euler angles to the corresponding rotation matrix R
-    x = np.deg2rad(x); y = np.deg2rad(y); z = np.deg2rad(z)  # convert the Euler angles to radians
-    Rx = np.array([[1, 0, 0], [0, np.cos(x), -np.sin(x)], [0, np.sin(x), np.cos(x)]])  # the rotation matrix around the x-axis
-    Ry = np.array([[np.cos(y), 0, np.sin(y)], [0, 1, 0], [-np.sin(y), 0, np.cos(y)]])  # the rotation matrix around the y-axis
-    Rz = np.array([[np.cos(z), -np.sin(z), 0], [np.sin(z), np.cos(z), 0], [0, 0, 1]])  # the rotation matrix around the z-axis
-    return Rx @ Ry @ Rz  # return the 3x3 rotation matrix
+def R_to_q(R):
+    """Use the shared stable rotation-matrix to quaternion conversion."""
+    return _shared_R_to_q(R)
+
+def ZYX_to_R(z, y, x):
+    """Use the shared ZYX yaw-pitch-roll rotation convention."""
+    return _shared_ZYX_to_R(z, y, x)
 def dRTt_dq(q, t):  # the partial derivative of the vector R^T(q)*t (where R^T(q) is the transpose of the rotation matrix R(q)) with respect to the quaternion q
     q = q.reshape((4,)); t = t.reshape((3,))
     s = q[0]; v1 = q[1]; v2 = q[2]; v3 = q[3]; t1 = t[0]; t2 = t[1]; t3 = t[2]  # extract the elements of the quaternion q and the vector t
