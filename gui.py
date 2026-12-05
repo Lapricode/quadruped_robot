@@ -1,12 +1,12 @@
-import sys
-import tkinter as tk
-import tkinter.messagebox as ms
+import math
+from dataclasses import replace
 
 import numpy as np
+import pygame
 
 from config import (
     AXIS_RANGES,
-    BODY_TILT_BOUNDS,
+    CYCLE_PERIODS,
     DEFAULT_BODY_LENGTH_X,
     DEFAULT_BODY_LENGTH_Y,
     DEFAULT_BODY_LENGTH_Z,
@@ -34,25 +34,19 @@ from config import (
     SWING_CLEARANCE_BOUNDS,
     TIME_STEPS,
     TOTAL_TIMES,
-    CYCLE_PERIODS,
     default_leg_bounds,
 )
-from dialogs import ask_parameters, choice, number
 from dynamics import INTEGRATION_METHODS, QuadrupedDynamics
-from math_utils import L_matrix, R_to_q, ZYX_to_R, q_to_R
-from optimization import LEG_LENGTH_MODES, ConstraintSettings, ObjectiveSettings, TrajectoryOptimization, Waypoint
-from widgets import GaitButton, MenuButton, MenuLabel
+from math_utils import R_to_q, ZYX_to_R, q_to_R
+from optimization import ConstraintSettings, LEG_LENGTH_MODES, ObjectiveSettings, TrajectoryOptimization, Waypoint
+from ui import Button, FieldSpec, FormOverlay, draw_text, ensure_fonts, FONT_SMALL, FONT_BIG
 
 
 class QuadrupedRobotApi:
-    def __init__(self, root, instance):
-        self.root = root
-        self.root.title(f"Quadruped robot api {instance + 1}")
-        self.root.geometry("+0+0")
-        self.root.resizable(False, False)
+    def __init__(self, instance=0):
         self.instance = instance
         self.grid_color_theme = 0
-        self.grid_color_themes_list = ["blue/\ngreen", "red/\nyellow"]
+        self.grid_color_themes_list = ["blue/green", "red/yellow"]
         self.x_axis_range = 5
         self.y_axis_range = 5
         self.z_axis_range = 5
@@ -61,9 +55,9 @@ class QuadrupedRobotApi:
         self.sensitivity_values = SENSITIVITY_VALUES
         self.sensitivity_degrees = SENSITIVITY_DEGREES
         self.workspace_sensitivity = self.sensitivity_values[self.sensitivity_degrees.index("normal")]
-        self.axis_terrain_enable = "on"
-        self.quadruped_robot_enable = "on"
-        self.quadruped_points_enable = "on"
+        self.axis_terrain_enable = True
+        self.quadruped_robot_enable = True
+        self.quadruped_points_enable = True
         self.pointing_to_point = "(0.00, 0.00, 0.00)"
         self.axis_terrain_points_num = 8
         self.feet_number = 4
@@ -75,7 +69,7 @@ class QuadrupedRobotApi:
         self.x_transfer_quadruped_com = 0
         self.y_transfer_quadruped_com = 0
         self.z_transfer_quadruped_com = 0
-        self.rotate_quadruped_matrix = np.eye(4)
+        self.rotate_quadruped_matrix = np.eye(3)
         self.simulation_speed_values = SIMULATION_SPEED_VALUES
         self.simulation_speed_degrees = SIMULATION_SPEED_DEGREES
         self.simulation_speed = self.simulation_speed_values[self.simulation_speed_degrees.index("normal")]
@@ -151,8 +145,7 @@ class QuadrupedRobotApi:
         self.current_total_time = self.total_time
         self.current_cycles_period = self.cycles_period
         self.current_gaits_period = self.gaits_period
-        self.chosen_cycle_tens = 0
-        self.chosen_cycle_units = 0
+        self.chosen_cycle = 0
         self.chosen_move_type = "walk"
         self.move_types_list = MOVE_TYPES
         self.move_types_contact_phases = MOVE_CONTACT_PHASES
@@ -171,180 +164,33 @@ class QuadrupedRobotApi:
         self.quadruped_traj_feet_positions = []
         self.trajectory_steps_counter = 0
 
-        self.create_workspace_menus_options()
-        self.switch_coor_system_matrix = np.array([[0, 1, 0, self.workspace_width / 2], [0, 0, -1, self.workspace_height / 2], [1, 0, 0, 0], [0, 0, 0, 1]])
+        self.scale_parameter = 1.0
+        self.y_cor_workspace_center = 0.0
+        self.z_cor_workspace_center = 0.0
+        self.rot_y_workspace = -20.0
+        self.rot_z_workspace = 35.0
+        self.dragging_rotate = False
+        self.dragging_pan = False
+        self.last_mouse = (0, 0)
+        self.status = "Ready."
+        self.overlay = None
+        self.running = True
+        self.screen = None
+        self.clock = None
+        self.viewport = pygame.Rect(20, 60, 700, 700)
+        self.panel = pygame.Rect(740, 60, 520, 700)
+        self.buttons = []
+        self.scroll_panel = 0
+        self.gait_rects = []
+        self.last_sim_ms = 0
+
         self.create_workspace_points_links()
         self.reset_workspace()
         self.calculate_draw_new_quadruped_model()
-        self.draw_next_workspace_frame()
-
-    def ask_fields(self, title, prompt, fields, validate=None):
-        return ask_parameters(self.root, title, prompt, fields, validate)
-
-    def create_workspace_menus_options(self):
-        self.workspace_height = 4 / 5 * self.root.winfo_screenheight()
-        self.workspace_width = 0.85 * 1 / 2 * self.root.winfo_screenwidth()
-        self.workspace = tk.Canvas(self.root, width=self.workspace_width, height=self.workspace_height, bg="yellow")
-        self.workspace.grid(row=1, rowspan=2, column=1, sticky=tk.NSEW)
-        self.workspace.bind("<Button-3>", lambda event: self.transfer_workspace_start(event))
-        self.workspace.bind("<B3-Motion>", lambda event: self.transfer_workspace(event))
-        self.workspace.bind("<Double-Button-3>", lambda event: self.reset_workspace(event))
-        self.workspace.bind("<Button-1>", lambda event: self.rotate_workspace_start(event))
-        self.workspace.bind("<B1-Motion>", lambda event: self.rotate_workspace(event))
-        if sys.platform.startswith("win"):
-            self.workspace.bind("<MouseWheel>", lambda event: self.scale_workspace(event))
-        elif sys.platform.startswith("linux") or sys.platform.startswith("cygwin"):
-            self.workspace.bind("<Button-4>", lambda event: self.scale_workspace(event, direction="up"))
-            self.workspace.bind("<Button-5>", lambda event: self.scale_workspace(event, direction="down"))
-        for point in range(self.total_points_num):
-            self.workspace.tag_unbind(f"point{point}", "<Enter>")
-            self.workspace.tag_bind(f"point{point}", "<Enter>", self.show_point_coordinates_helper(point))
-
-        borders_width = 50
-        workspace_edges_color = "cyan"
-        self.workspace_up_edge = tk.Frame(self.root, width=2 * self.workspace_width, height=borders_width, bg=workspace_edges_color)
-        self.workspace_left_edge = tk.Frame(self.root, width=2 * borders_width, height=self.workspace_height, bg=workspace_edges_color)
-        self.workspace_right_edge = tk.Frame(self.root, width=borders_width, height=self.workspace_height, bg=workspace_edges_color)
-        self.workspace_up_edge.grid(row=0, column=0, columnspan=5, sticky=tk.NSEW)
-        self.workspace_left_edge.grid(row=1, rowspan=2, column=0, sticky=tk.NSEW)
-        self.workspace_right_edge.grid(row=1, rowspan=2, column=2, sticky=tk.NSEW)
-        MenuLabel(self.workspace_up_edge, "Quadruped Robot API:", "Calibri 20 bold", "black", workspace_edges_color, 1 / 2 * 2 * (self.workspace_width + borders_width), borders_width / 2)
-
-        left_edge_width = 2 * borders_width
-        left_edge_height = self.workspace_height
-        left_edge_rows = 16
-        left_edge_font = 12
-        MenuLabel(self.workspace_left_edge, "Control\nsensitivity:", f"Calibri {left_edge_font} bold", "black", workspace_edges_color, left_edge_width / 2, left_edge_height / (left_edge_rows + 1))
-        self.change_control_sensitivity_button = MenuButton(self.workspace_left_edge, self.sensitivity_degrees[1], f"Calibri {left_edge_font} bold", "magenta", workspace_edges_color, left_edge_width / 2, 2 * left_edge_height / (left_edge_rows + 1), self.change_workspace_control_sensitivity).button
-        MenuLabel(self.workspace_left_edge, "X axis range:", f"Calibri {left_edge_font} bold", "black", workspace_edges_color, left_edge_width / 2, 3 * left_edge_height / (left_edge_rows + 1))
-        self.change_x_axis_range_button = MenuButton(self.workspace_left_edge, f"{self.x_axis_range}", f"Calibri {left_edge_font} bold", "magenta", workspace_edges_color, left_edge_width / 2, 4 * left_edge_height / (left_edge_rows + 1), self.change_x_axis_range).button
-        MenuLabel(self.workspace_left_edge, "Y axis range:", f"Calibri {left_edge_font} bold", "black", workspace_edges_color, left_edge_width / 2, 5 * left_edge_height / (left_edge_rows + 1))
-        self.change_y_axis_range_button = MenuButton(self.workspace_left_edge, f"{self.y_axis_range}", f"Calibri {left_edge_font} bold", "magenta", workspace_edges_color, left_edge_width / 2, 6 * left_edge_height / (left_edge_rows + 1), self.change_y_axis_range).button
-        MenuLabel(self.workspace_left_edge, "Z axis range:", f"Calibri {left_edge_font} bold", "black", workspace_edges_color, left_edge_width / 2, 7 * left_edge_height / (left_edge_rows + 1))
-        self.change_z_axis_range_button = MenuButton(self.workspace_left_edge, f"{self.z_axis_range}", f"Calibri {left_edge_font} bold", "magenta", workspace_edges_color, left_edge_width / 2, 8 * left_edge_height / (left_edge_rows + 1), self.change_z_axis_range).button
-        MenuLabel(self.workspace_left_edge, "Axis/\nTerrain:", f"Calibri {left_edge_font} bold", "black", workspace_edges_color, left_edge_width / 2, 9 * left_edge_height / (left_edge_rows + 1))
-        self.show_axis_terrain_button = MenuButton(self.workspace_left_edge, self.axis_terrain_enable, f"Calibri {left_edge_font} bold", "magenta", workspace_edges_color, left_edge_width / 2, 10 * left_edge_height / (left_edge_rows + 1), self.show_axis_terrain).button
-        MenuLabel(self.workspace_left_edge, "Quadruped\nrobot:", f"Calibri {left_edge_font} bold", "black", workspace_edges_color, left_edge_width / 2, 11 * left_edge_height / (left_edge_rows + 1))
-        self.show_quadruped_robot_button = MenuButton(self.workspace_left_edge, self.quadruped_robot_enable, f"Calibri {left_edge_font} bold", "magenta", workspace_edges_color, left_edge_width / 2, 12 * left_edge_height / (left_edge_rows + 1), self.show_quadruped_robot).button
-        MenuLabel(self.workspace_left_edge, "Quadruped\npoints:", f"Calibri {left_edge_font} bold", "black", workspace_edges_color, left_edge_width / 2, 13 * left_edge_height / (left_edge_rows + 1))
-        self.show_quadruped_points_button = MenuButton(self.workspace_left_edge, self.quadruped_points_enable, f"Calibri {left_edge_font} bold", "magenta", workspace_edges_color, left_edge_width / 2, 14 * left_edge_height / (left_edge_rows + 1), self.show_quadruped_points).button
-        MenuLabel(self.workspace_left_edge, "Simulation\nspeed:", f"Calibri {left_edge_font} bold", "black", workspace_edges_color, left_edge_width / 2, 15 * left_edge_height / (left_edge_rows + 1))
-        self.change_simulation_speed_button = MenuButton(self.workspace_left_edge, "normal", f"Calibri {left_edge_font} bold", "magenta", workspace_edges_color, left_edge_width / 2, 16 * left_edge_height / (left_edge_rows + 1), self.change_simulation_speed).button
-
-        menus_background_width = self.workspace_width / 2
-        menus_background_height = self.workspace_height - 5 * borders_width
-        self.menu1_width = menus_background_width
-        self.menu1_height = menus_background_height
-        self.menu1_rows = 10
-        self.menu2_width = menus_background_width
-        self.menu2_height = menus_background_height
-        self.menu2_rows = 18
-        self.menu3_width = 2 * menus_background_width
-        self.menu3_height = self.workspace_height - menus_background_height
-        self.menu3_rows = 7
-        menu_font = 12
-        menu_bg_color = "black"
-        self.menu1 = tk.Frame(self.root, width=self.menu1_width, height=self.menu1_height, bg=menu_bg_color, highlightbackground="red", highlightcolor="red", highlightthickness=5)
-        self.menu1.grid(row=1, column=3, sticky=tk.NSEW)
-        self.menu2 = tk.Frame(self.root, width=self.menu2_width, height=self.menu2_height, bg=menu_bg_color, highlightbackground="red", highlightcolor="red", highlightthickness=5)
-        self.menu2.grid(row=1, column=4, sticky=tk.NSEW)
-        self.menu3 = tk.Frame(self.root, width=self.menu3_width, height=self.menu3_height, bg=menu_bg_color, highlightbackground="red", highlightcolor="red", highlightthickness=5)
-        self.menu3.grid(row=2, column=3, columnspan=2, sticky=tk.NSEW)
-
-        MenuLabel(self.menu1, "Quadruped robot model:", f"Arial {menu_font} bold underline", "gold", menu_bg_color, self.menu1_width / 2, self.menu1_height / (self.menu1_rows + 1))
-        MenuLabel(self.menu1, "Mass m\n(kg):", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu1_width / 5, 2.3 * self.menu1_height / (self.menu1_rows + 1))
-        self.change_mass_button = MenuButton(self.menu1, "m", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu1_width / 5, 2.3 * self.menu1_height / (self.menu1_rows + 1), self.change_quadruped_mass).button
-        MenuLabel(self.menu1, "Gravity g\n(m/s^2):", f"Arial {menu_font} bold", "lime", menu_bg_color, 3 * self.menu1_width / 5, 2.3 * self.menu1_height / (self.menu1_rows + 1))
-        self.change_gravity_button = MenuButton(self.menu1, "g", f"Calibri {menu_font} bold", "white", menu_bg_color, 4 * self.menu1_width / 5, 2.3 * self.menu1_height / (self.menu1_rows + 1), self.change_quadruped_gravity).button
-        MenuLabel(self.menu1, "Inertia\ntensor I\n(kg*m^2):", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu1_width / 5, 4.0 * self.menu1_height / (self.menu1_rows + 1))
-        inertia_buttons = [
-            ("Ixx", 2 / 5, 3.5, self.change_quadruped_Ixx_inertia),
-            ("Iyy", 3 / 5, 3.5, self.change_quadruped_Iyy_inertia),
-            ("Izz", 4 / 5, 3.5, self.change_quadruped_Izz_inertia),
-            ("Ixy", 2 / 5, 4.5, self.change_quadruped_Ixy_inertia),
-            ("Ixz", 3 / 5, 4.5, self.change_quadruped_Ixz_inertia),
-            ("Iyz", 4 / 5, 4.5, self.change_quadruped_Iyz_inertia),
-        ]
-        for text, x_ratio, ordinate, command in inertia_buttons:
-            button = MenuButton(self.menu1, text, f"Calibri {menu_font} bold", "white", menu_bg_color, x_ratio * self.menu1_width, ordinate * self.menu1_height / (self.menu1_rows + 1), command).button
-            setattr(self, f"change_{text.lower()}_button", button)
-        MenuLabel(self.menu1, "Body\ndetails:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu1_width / 4, 6.0 * self.menu1_height / (self.menu1_rows + 1))
-        self.change_body_length_x_button = MenuButton(self.menu1, "length x", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu1_width / 4, 5.5 * self.menu1_height / (self.menu1_rows + 1), self.change_body_length_x).button
-        self.change_body_length_y_button = MenuButton(self.menu1, "length y", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu1_width / 4, 5.5 * self.menu1_height / (self.menu1_rows + 1), self.change_body_length_y).button
-        self.change_body_length_z_button = MenuButton(self.menu1, "length z", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu1_width / 4, 6.5 * self.menu1_height / (self.menu1_rows + 1), self.change_body_length_z).button
-        self.adjust_inertia_button = MenuButton(self.menu1, "adjust I", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu1_width / 4, 6.5 * self.menu1_height / (self.menu1_rows + 1), self.adjust_quadruped_inertia).button
-        MenuLabel(self.menu1, "Feet /\nLegs\ndetails:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu1_width / 4, 8.3 * self.menu1_height / (self.menu1_rows + 1))
-        self.change_left_fore_foot_button = MenuButton(self.menu1, "LF pos", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu1_width / 4, 7.5 * self.menu1_height / (self.menu1_rows + 1), self.change_left_fore_foot_position).button
-        self.change_feet_height_button = MenuButton(self.menu1, "height", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu1_width / 4, 8.3 * self.menu1_height / (self.menu1_rows + 1), self.change_feet_height).button
-        self.change_left_hind_foot_dist_button = MenuButton(self.menu1, "LF -> LH", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu1_width / 4, 7.8 * self.menu1_height / (self.menu1_rows + 1), self.change_dist_from_left_hind_foot).button
-        self.change_right_fore_foot_dist_button = MenuButton(self.menu1, "LF -> RF", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu1_width / 4, 8.8 * self.menu1_height / (self.menu1_rows + 1), self.change_dist_from_right_fore_foot).button
-        self.feet_legs_bounds_button = MenuButton(self.menu1, "bounds", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu1_width / 4, 9.1 * self.menu1_height / (self.menu1_rows + 1), self.change_feet_legs_bounds).button
-        MenuLabel(self.menu1, "Model:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu1_width / 4, 10 * self.menu1_height / (self.menu1_rows + 1))
-        self.show_model_button = MenuButton(self.menu1, "show", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu1_width / 4, 10 * self.menu1_height / (self.menu1_rows + 1), self.show_current_quadruped_robot_model).button
-        self.default_model_button = MenuButton(self.menu1, "default", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu1_width / 4, 10 * self.menu1_height / (self.menu1_rows + 1), self.get_default_quadruped_robot_model).button
-
-        menu2_y = lambda ordinate: ordinate * self.menu2_height / (self.menu2_rows + 1)
-        MenuLabel(self.menu2, "Optimization / Simulation options:", f"Arial {menu_font} bold underline", "gold", menu_bg_color, self.menu2_width / 2, menu2_y(1))
-        MenuLabel(self.menu2, "Total time (sec):", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(2))
-        self.change_total_time_button = MenuButton(self.menu2, self.total_time, f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(2), self.change_simulation_total_time).button
-        MenuLabel(self.menu2, "Cycles\nT (sec):", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 5, menu2_y(3))
-        self.change_cycles_period_button = MenuButton(self.menu2, self.cycles_period, f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 5, menu2_y(3), self.change_simulation_cycles_period).button
-        MenuLabel(self.menu2, "Cycles\nnumber:", f"Arial {menu_font} bold", "lime", menu_bg_color, 3 * self.menu2_width / 5, menu2_y(3))
-        self.cycles_number_indicator = MenuLabel(self.menu2, self.cycles_number, f"Calibri {menu_font} bold", "yellow", menu_bg_color, 4 * self.menu2_width / 5, menu2_y(3)).label
-        MenuLabel(self.menu2, "Gaits\nT (sec):", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 5, menu2_y(4.4))
-        self.change_gaits_period_button = MenuButton(self.menu2, self.gaits_period, f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 5, menu2_y(4.4), self.change_simulation_gaits_period).button
-        MenuLabel(self.menu2, "Gaits\nnumber:", f"Arial {menu_font} bold", "lime", menu_bg_color, 3 * self.menu2_width / 5, menu2_y(4.4))
-        self.gaits_number_indicator = MenuLabel(self.menu2, self.gaits_number, f"Calibri {menu_font} bold", "yellow", menu_bg_color, 4 * self.menu2_width / 5, menu2_y(4.4)).label
-        MenuLabel(self.menu2, "----------", f"Arial {menu_font} bold", "brown", menu_bg_color, self.menu2_width / 2, menu2_y(5.2))
-        MenuLabel(self.menu2, "dt (sec):", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(6))
-        self.change_dt_button = MenuButton(self.menu2, self.dt, f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(6), self.change_simulation_dt).button
-        MenuLabel(self.menu2, "Integrator:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(7))
-        self.change_integration_method_button = MenuButton(self.menu2, self.integration_method, f"Calibri {menu_font - 2} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(7), self.change_integration_method).button
-        MenuLabel(self.menu2, "Friction μ:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(8))
-        self.change_friction_coefficient_button = MenuButton(self.menu2, f"{self.friction_coefficient:.2f}", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(8), self.change_friction_coefficient).button
-        MenuLabel(self.menu2, "Initial\nstate:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 5, menu2_y(9.3))
-        self.change_initial_com_pos_button = MenuButton(self.menu2, "position", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 4, menu2_y(8.9), self.change_quadruped_initial_position).button
-        self.change_initial_body_orient_button = MenuButton(self.menu2, "orientation", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 4, menu2_y(9.7), self.change_quadruped_initial_orientation).button
-        self.show_initial_state_button = MenuButton(self.menu2, "show", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu2_width / 4, menu2_y(9.3), self.visualize_quadruped_initial_state).button
-        MenuLabel(self.menu2, "Final\nstate:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 5, menu2_y(10.6))
-        self.change_final_com_pos_button = MenuButton(self.menu2, "position", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 4, menu2_y(10.2), self.change_quadruped_final_position).button
-        self.change_final_body_orient_button = MenuButton(self.menu2, "orientation", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 4, menu2_y(11.0), self.change_quadruped_final_orientation).button
-        self.show_final_state_button = MenuButton(self.menu2, "show", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu2_width / 4, menu2_y(10.6), self.visualize_quadruped_final_state).button
-        MenuLabel(self.menu2, "----------", f"Arial {menu_font} bold", "brown", menu_bg_color, self.menu2_width / 2, menu2_y(11.6))
-        MenuLabel(self.menu2, "Leg length:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(12.4))
-        self.change_leg_length_mode_button = MenuButton(self.menu2, self.leg_length_mode, f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(12.4), self.change_leg_length_mode).button
-        MenuLabel(self.menu2, "Max tilt:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(13.4))
-        self.change_max_body_tilt_button = MenuButton(self.menu2, self.tilt_label(), f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(13.4), self.change_max_body_tilt).button
-        MenuLabel(self.menu2, "Swing clear.:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(14.4))
-        self.change_swing_clearance_button = MenuButton(self.menu2, self.clearance_label(), f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(14.4), self.change_swing_clearance).button
-        MenuLabel(self.menu2, "Objective:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(15.2))
-        self.change_objective_button = MenuButton(self.menu2, "weights", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(15.2), self.change_objective_weights).button
-        MenuLabel(self.menu2, "Waypoints:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 3, menu2_y(16.0))
-        self.manage_waypoints_button = MenuButton(self.menu2, "0", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 3, menu2_y(16.0), self.manage_waypoints).button
-        MenuLabel(self.menu2, "Optimization /\nSimulation:", f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu2_width / 5, menu2_y(16.9))
-        self.run_optimization_simulation_button = MenuButton(self.menu2, "START", f"Calibri {menu_font} bold", "white", menu_bg_color, 2 * self.menu2_width / 4, menu2_y(16.9), self.run_optimization_simulation).button
-        self.show_quadruped_trajectory_button = MenuButton(self.menu2, "show", f"Calibri {menu_font} bold", "white", menu_bg_color, 3 * self.menu2_width / 4, menu2_y(16.9), self.show_quadruped_trajectory).button
-
-        MenuLabel(self.menu3, "Gaits Sequence / Scheduling for the feet of the quadruped robot:", f"Arial {menu_font} bold underline", "gold", menu_bg_color, self.menu3_width / 2, 0.5 * self.menu3_height / (self.menu3_rows + 1))
-        for index, text in enumerate(["Left Fore (LF):", "Left Hind (LH):", "Right Fore (RF):", "Right Hind (RH):"]):
-            MenuLabel(self.menu3, text, f"Arial {menu_font} bold", "lime", menu_bg_color, self.menu3_width / 8, (1.5 + index) * self.menu3_height / (self.menu3_rows + 1))
-        self.gaits_sequence_background_width = 0.95 * 3 / 4 * self.menu3_width
-        self.gaits_sequence_background_height = 4 * self.menu3_height / (self.menu3_rows + 1)
-        self.gaits_sequence_background = tk.Canvas(self.menu3, width=self.gaits_sequence_background_width, height=self.gaits_sequence_background_height, bg="black", bd=2, relief="solid")
-        self.gaits_sequence_background.place(x=1 / 4 * self.menu3_width, y=1.0 * self.menu3_height / (self.menu3_rows + 1))
-        self.current_total_time_label = MenuLabel(self.menu3, f"Total time (sec): {self.current_total_time}", f"Arial {menu_font - 3} bold", "pink", menu_bg_color, self.menu3_width / 8, 5.8 * self.menu3_height / (self.menu3_rows + 1)).label
-        self.current_cycles_period_label = MenuLabel(self.menu3, f"Cycles period (sec): {self.current_cycles_period}", f"Arial {menu_font - 3} bold", "pink", menu_bg_color, self.menu3_width / 8, 6.5 * self.menu3_height / (self.menu3_rows + 1)).label
-        self.current_gaits_period_label = MenuLabel(self.menu3, f"Gaits period (sec): {self.current_gaits_period}", f"Arial {menu_font - 3} bold", "pink", menu_bg_color, self.menu3_width / 8, 7.2 * self.menu3_height / (self.menu3_rows + 1)).label
-        MenuLabel(self.menu3, "Cycle number:", f"Arial {menu_font} bold", "lime", menu_bg_color, 1.15 / 3 * self.menu3_width, 6 * self.menu3_height / (self.menu3_rows + 1))
-        self.change_chosen_cycle_tens_button = MenuButton(self.menu3, self.chosen_cycle_tens, f"Calibri {menu_font} bold", "white", menu_bg_color, (1.15 / 3 * self.menu3_width + 73), 6 * self.menu3_height / (self.menu3_rows + 1), self.change_chosen_cycle_tens).button
-        self.change_chosen_cycle_units_button = MenuButton(self.menu3, self.chosen_cycle_units, f"Calibri {menu_font} bold", "white", menu_bg_color, (1.15 / 3 * self.menu3_width + 87), 6 * self.menu3_height / (self.menu3_rows + 1), self.change_chosen_cycle_units).button
-        MenuLabel(self.menu3, "Move type:", f"Arial {menu_font} bold", "lime", menu_bg_color, 1.15 / 3 * self.menu3_width, 7 * self.menu3_height / (self.menu3_rows + 1))
-        self.change_chosen_move_type_button = MenuButton(self.menu3, self.chosen_move_type, f"Calibri {menu_font} bold", "white", menu_bg_color, 1.15 / 3 * self.menu3_width + 80, 7 * self.menu3_height / (self.menu3_rows + 1), self.change_chosen_move_type).button
-        self.apply_move_to_cycle_button = MenuButton(self.menu3, "apply to cycle", f"Calibri {menu_font} bold", "white", menu_bg_color, 1.15 / 3 * self.menu3_width + 180, 6 * self.menu3_height / (self.menu3_rows + 1), self.apply_move_type_to_cycle).button
-        self.apply_move_to_all_cycles_button = MenuButton(self.menu3, "apply to all", f"Calibri {menu_font} bold", "white", menu_bg_color, 1.15 / 3 * self.menu3_width + 180, 7 * self.menu3_height / (self.menu3_rows + 1), self.apply_move_type_to_all_cycles).button
-        self.make_new_grid_button = MenuButton(self.menu3, "new\ngrid", f"Calibri {menu_font} bold", "white", menu_bg_color, 9 / 10 * self.menu3_width, 6.5 * self.menu3_height / (self.menu3_rows + 1), self.make_gaits_sequence_grid).button
         self.make_gaits_sequence_grid()
+        self.apply_workspace_transformation()
 
+    # ---------- model / workspace ----------
     def create_workspace_points_links(self, event=None):
         self.axis_terrain_points = np.zeros((self.axis_terrain_points_num, 3), dtype=float)
         self.quadruped_robot_points = np.zeros((self.quadruped_robot_points_num, 3), dtype=float)
@@ -356,7 +202,6 @@ class QuadrupedRobotApi:
         self.axis_terrain_points[5] = [self.x_axis_range, 0, 0]
         self.axis_terrain_points[6] = [self.x_axis_range, self.y_axis_range, 0]
         self.axis_terrain_points[7] = [0, self.y_axis_range, 0]
-        self.axis_terrain_points = np.concatenate((self.axis_terrain_points, np.ones((self.axis_terrain_points_num, 1))), axis=1)
         for i in range(2 * self.feet_number):
             self.quadruped_robot_points[i] = self.feet_pos[i % self.feet_number] + np.array([0, 0, (i // self.feet_number) * self.feet_height])
         body_surplus_x = self.body_length_x - self.feet_x_dist
@@ -368,7 +213,6 @@ class QuadrupedRobotApi:
                 self.feet_height + (j // 4) * self.body_length_z,
             ])
         self.quadruped_robot_points[-1] = self.center_of_mass
-        self.quadruped_robot_points = np.concatenate((self.quadruped_robot_points, np.ones((self.quadruped_robot_points_num, 1))), axis=1)
         self.points_links = self.total_points_num * [None]
         self.points_links[0] = [1, 2, 3]
         for i in range(self.feet_number):
@@ -381,424 +225,54 @@ class QuadrupedRobotApi:
             else:
                 self.points_links[links_counter + j] = [links_counter + j + 4]
 
-    def apply_workspace_transformation(self, event=None):
-        self.workspace_transfer_matrix = np.array([[1, 0, 0, 0], [0, 1, 0, self.y_cor_workspace_center], [0, 0, 1, self.z_cor_workspace_center], [0, 0, 0, 1]])
-        scale = self.magnify_workspace_constant * self.scale_parameter
-        self.workspace_scale_matrix = np.array([[scale, 0, 0, 0], [0, scale, 0, 0], [0, 0, scale, 0], [0, 0, 0, 1]])
-        ry = np.deg2rad(self.rot_y_workspace)
-        rz = np.deg2rad(self.rot_z_workspace)
-        self.workspace_y_rot_matrix = np.array([[np.cos(ry), 0, np.sin(ry), 0], [0, 1, 0, 0], [-np.sin(ry), 0, np.cos(ry), 0], [0, 0, 0, 1]])
-        self.workspace_z_rot_matrix = np.array([[np.cos(rz), -np.sin(rz), 0, 0], [np.sin(rz), np.cos(rz), 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
-        self.workspace_rotation_matrix = self.workspace_y_rot_matrix @ self.workspace_z_rot_matrix
-        self.workspace_transformation_matrix = self.workspace_transfer_matrix @ self.workspace_rotation_matrix @ self.workspace_scale_matrix
-        self.apply_quadruped_robot_transformation()
-        self.workspace_points = np.concatenate((self.axis_terrain_points, self.transformed_quadruped_robot_points), axis=0)
-        self.canvas_moved_points = (self.switch_coor_system_matrix @ self.workspace_transformation_matrix @ np.concatenate((self.axis_terrain_points, self.transformed_quadruped_robot_points), axis=0).T).T
-
-    def apply_quadruped_robot_transformation(self, event=None):
-        transfer_quadruped_matrix = np.array([[1, 0, 0, self.x_transfer_quadruped_com], [0, 1, 0, self.y_transfer_quadruped_com], [0, 0, 1, self.z_transfer_quadruped_com], [0, 0, 0, 1]])
-        rotate_quadruped_matrix = np.concatenate((self.rotate_quadruped_matrix, np.array([[0, 0, 0]]).T), axis=1)
-        rotate_quadruped_matrix = np.concatenate((rotate_quadruped_matrix, np.array([[0, 0, 0, 1]])), axis=0)
-        reset_transfer_inv = np.array([[1, 0, 0, self.center_of_mass[0]], [0, 1, 0, self.center_of_mass[1]], [0, 0, 1, self.center_of_mass[2]], [0, 0, 0, 1]])
-        reset_transfer_matrix = np.array([[1, 0, 0, -self.center_of_mass[0]], [0, 1, 0, -self.center_of_mass[1]], [0, 0, 1, -self.center_of_mass[2]], [0, 0, 0, 1]])
-        self.transformed_quadruped_robot_points = (transfer_quadruped_matrix @ reset_transfer_inv @ rotate_quadruped_matrix @ reset_transfer_matrix @ self.quadruped_robot_points.T).T
+    def apply_quadruped_robot_transformation(self):
+        transfer = np.eye(4)
+        transfer[:3, 3] = [self.x_transfer_quadruped_com, self.y_transfer_quadruped_com, self.z_transfer_quadruped_com]
+        rotate = np.eye(4)
+        rotate[:3, :3] = self.rotate_quadruped_matrix
+        reset_inv = np.eye(4)
+        reset_inv[:3, 3] = self.center_of_mass
+        reset = np.eye(4)
+        reset[:3, 3] = -self.center_of_mass
+        points_h = np.concatenate((self.quadruped_robot_points, np.ones((self.quadruped_robot_points_num, 1))), axis=1)
+        self.transformed_quadruped_robot_points = (transfer @ reset_inv @ rotate @ reset @ points_h.T).T[:, :3]
         if self.simulation_is_running and self.trajectory_steps_counter < self.K:
             for foot in range(self.feet_number):
-                for j in range(3):
-                    self.transformed_quadruped_robot_points[foot][j] = self.quadruped_traj_feet_positions[self.trajectory_steps_counter][3 * foot + j]
+                self.transformed_quadruped_robot_points[foot] = self.quadruped_traj_feet_positions[self.trajectory_steps_counter][3 * foot : 3 * foot + 3]
+
+    def apply_workspace_transformation(self):
+        self.apply_quadruped_robot_transformation()
+        world = np.concatenate((self.axis_terrain_points, self.transformed_quadruped_robot_points), axis=0)
+        ry = np.deg2rad(self.rot_y_workspace)
+        rz = np.deg2rad(self.rot_z_workspace)
+        Ry = np.array([[np.cos(ry), 0, np.sin(ry)], [0, 1, 0], [-np.sin(ry), 0, np.cos(ry)]])
+        Rz = np.array([[np.cos(rz), -np.sin(rz), 0], [np.sin(rz), np.cos(rz), 0], [0, 0, 1]])
+        R = Ry @ Rz
+        rotated = (R @ world.T).T
+        scale = self.magnify_workspace_constant * self.scale_parameter
+        cx = self.viewport.x + self.viewport.w / 2 + self.y_cor_workspace_center
+        cy = self.viewport.y + self.viewport.h / 2 - self.z_cor_workspace_center
+        pts = []
+        for p in rotated:
+            # map world x->depth, y->screen x, z->screen -y
+            sx = cx + p[1] * scale
+            sy = cy - p[2] * scale
+            depth = p[0]
+            pts.append((sx, sy, depth))
+        self.canvas_points = pts
+        self.workspace_points_world = world
 
     def reset_workspace(self, event=None):
         self.scale_parameter = 1
         self.y_cor_workspace_center = 0
         self.z_cor_workspace_center = 0
-        self.rot_y_workspace = 0
-        self.rot_z_workspace = 0
+        self.rot_y_workspace = -20.0
+        self.rot_z_workspace = 35.0
         self.x_transfer_quadruped_com = 0
         self.y_transfer_quadruped_com = 0
         self.z_transfer_quadruped_com = 0
-        self.rotate_quadruped_matrix = ZYX_to_R(0, 0, 0)
+        self.rotate_quadruped_matrix = np.eye(3)
         self.apply_workspace_transformation()
-
-    def transfer_workspace_start(self, event):
-        self.last_transfer_y = event.x
-        self.last_transfer_z = event.y
-
-    def transfer_workspace(self, event):
-        self.y_cor_workspace_center += 2 * self.workspace_sensitivity * (event.x - self.last_transfer_y)
-        self.z_cor_workspace_center -= 2 * self.workspace_sensitivity * (event.y - self.last_transfer_z)
-        self.last_transfer_y = event.x
-        self.last_transfer_z = event.y
-        self.apply_workspace_transformation()
-
-    def scale_workspace(self, event, direction=None):
-        if direction:
-            if direction == "down" and self.scale_parameter >= 0.2:
-                self.scale_parameter -= self.workspace_sensitivity / 5.0
-            elif direction == "up" and self.scale_parameter <= 15.0:
-                self.scale_parameter += self.workspace_sensitivity / 5.0
-        else:
-            if event.delta < 0.0 and self.scale_parameter >= 0.2:
-                self.scale_parameter -= self.workspace_sensitivity / 5.0
-            elif event.delta > 0.0 and self.scale_parameter <= 15.0:
-                self.scale_parameter += self.workspace_sensitivity / 5.0
-        self.apply_workspace_transformation()
-
-    def rotate_workspace_start(self, event):
-        self.last_rotation_y = event.y
-        self.last_rotation_z = event.x
-
-    def rotate_workspace(self, event):
-        self.rot_y_workspace += self.workspace_sensitivity / 2 * (event.y - self.last_rotation_y)
-        self.rot_z_workspace += self.workspace_sensitivity / 2 * (event.x - self.last_rotation_z)
-        self.last_rotation_y = event.y
-        self.last_rotation_z = event.x
-        self.apply_workspace_transformation()
-
-    def draw_next_workspace_frame(self):
-        self.workspace.delete("all")
-        self.points_to_draw = []
-        self.links_to_draw = []
-        self.canvas_moved_points = np.array(self.canvas_moved_points).tolist()
-        if self.axis_terrain_enable == "on":
-            self.points_to_draw = self.canvas_moved_points[: self.axis_terrain_points_num] + self.quadruped_robot_points_num * [None]
-            self.links_to_draw = self.points_links[: self.axis_terrain_points_num] + self.quadruped_robot_points_num * [None]
-        if self.quadruped_robot_enable == "on":
-            if self.quadruped_points_enable == "on":
-                self.points_to_draw = self.axis_terrain_points_num * [None] + self.canvas_moved_points[self.axis_terrain_points_num :]
-            self.links_to_draw = self.axis_terrain_points_num * [None] + self.points_links[self.axis_terrain_points_num :]
-        if self.axis_terrain_enable == "on" and self.quadruped_robot_enable == "on":
-            if self.quadruped_points_enable == "on":
-                self.points_to_draw = self.canvas_moved_points
-            else:
-                self.points_to_draw = self.canvas_moved_points[: self.axis_terrain_points_num]
-            self.links_to_draw = self.points_links
-        if self.axis_terrain_enable == "on":
-            first_point = 4
-            self.workspace.create_polygon(
-                [
-                    self.canvas_moved_points[first_point][0], self.canvas_moved_points[first_point][1],
-                    self.canvas_moved_points[first_point + 1][0], self.canvas_moved_points[first_point + 1][1],
-                    self.canvas_moved_points[first_point + 2][0], self.canvas_moved_points[first_point + 2][1],
-                    self.canvas_moved_points[first_point + 3][0], self.canvas_moved_points[first_point + 3][1],
-                ],
-                width=1, fill="gray", activefill="gray",
-            )
-        for point in range(len(self.links_to_draw)):
-            if self.links_to_draw[point] is not None:
-                for link in self.points_links[point]:
-                    if link < self.axis_terrain_points_num:
-                        link_color = "brown"
-                    elif link < self.axis_terrain_points_num + 2 * self.feet_number:
-                        link_color = "red"
-                    else:
-                        link_color = "blue"
-                    if point == self.axis_terrain_points_num + 3 * self.feet_number and link == self.axis_terrain_points_num + 3 * self.feet_number + 2:
-                        link_color = "magenta"
-                    self.workspace.create_line(self.canvas_moved_points[point][0], self.canvas_moved_points[point][1], self.canvas_moved_points[link][0], self.canvas_moved_points[link][1], width=5, fill=link_color, activefill="white")
-        for point in range(len(self.points_to_draw)):
-            if self.points_to_draw[point] is not None:
-                self.workspace.create_line(self.canvas_moved_points[point][0], self.canvas_moved_points[point][1], self.canvas_moved_points[point][0], self.canvas_moved_points[point][1], width=10, fill="black", capstyle="round", activefill="white", tags=f"point{point}")
-        if self.quadruped_robot_enable == "on":
-            self.workspace.create_line(self.canvas_moved_points[-1][0], self.canvas_moved_points[-1][1], self.canvas_moved_points[-1][0], self.canvas_moved_points[-1][1], width=12, fill="green", capstyle="round", activefill="white", tags=f"point{self.total_points_num - 1}")
-        if self.axis_terrain_enable == "on":
-            self.workspace.create_text(self.canvas_moved_points[1][0] - 15, self.canvas_moved_points[1][1], text="x", font="Calibri 15 bold", fill="black")
-            self.workspace.create_text(self.canvas_moved_points[2][0] + 15, self.canvas_moved_points[2][1], text="y", font="Calibri 15 bold", fill="black")
-            self.workspace.create_text(self.canvas_moved_points[3][0] + 15, self.canvas_moved_points[3][1], text="z", font="Calibri 15 bold", fill="black")
-        self.workspace.after(10, self.draw_next_workspace_frame)
-
-    def show_point_coordinates_helper(self, point):
-        return lambda event: self.show_point_coordinates(point, event)
-
-    def show_point_coordinates(self, point, event=None):
-        self.pointing_to_point = f"({self.workspace_points[point][0]:.2f}, {self.workspace_points[point][1]:.2f}, {self.workspace_points[point][2]:.2f})"
-        self.workspace.create_text(self.workspace_width / 2, self.workspace_height - 20, text=f"Pointing to: {self.pointing_to_point}", font="Calibri 12 bold", fill="black")
-
-    def change_workspace_control_sensitivity(self, event=None):
-        values = self.ask_fields(
-            "Workspace control sensitivity",
-            "Choose the workspace control sensitivity:",
-            [choice("sensitivity", "Control sensitivity", self.sensitivity_degrees, self.sensitivity_degrees[self.sensitivity_values.index(self.workspace_sensitivity)])],
-        )
-        if values is None:
-            return
-        self.workspace_sensitivity = self.sensitivity_values[self.sensitivity_degrees.index(values["sensitivity"])]
-        self.change_control_sensitivity_button.configure(text=values["sensitivity"])
-
-    def _change_axis_range(self, axis):
-        current = getattr(self, f"{axis}_axis_range")
-        values = self.ask_fields(
-            f"Change {axis.upper()} axis range",
-            f"Choose the {axis.upper()} axis range:",
-            [choice("axis_range", f"{axis.upper()} axis range", self.axis_range_values, current)],
-        )
-        if values is None:
-            return
-        setattr(self, f"{axis}_axis_range", values["axis_range"])
-        getattr(self, f"change_{axis}_axis_range_button").configure(text=values["axis_range"])
-        self.create_workspace_points_links()
-        self.apply_workspace_transformation()
-
-    def change_x_axis_range(self, event=None):
-        self._change_axis_range("x")
-
-    def change_y_axis_range(self, event=None):
-        self._change_axis_range("y")
-
-    def change_z_axis_range(self, event=None):
-        self._change_axis_range("z")
-
-    def _change_display_state(self, attribute, button, title):
-        values = self.ask_fields(title, "Choose the display state:", [choice("state", "State", ["on", "off"], getattr(self, attribute))])
-        if values is None:
-            return
-        setattr(self, attribute, values["state"])
-        button.configure(text=values["state"])
-
-    def show_axis_terrain(self, event=None):
-        self._change_display_state("axis_terrain_enable", self.show_axis_terrain_button, "Axis and terrain")
-
-    def show_quadruped_robot(self, event=None):
-        self._change_display_state("quadruped_robot_enable", self.show_quadruped_robot_button, "Quadruped robot")
-
-    def show_quadruped_points(self, event=None):
-        self._change_display_state("quadruped_points_enable", self.show_quadruped_points_button, "Quadruped points")
-
-    def change_simulation_speed(self, event=None):
-        current = self.simulation_speed_degrees[self.simulation_speed_values.index(self.simulation_speed)]
-        values = self.ask_fields("Simulation speed", "Choose the simulation speed:", [choice("speed", "Simulation speed", self.simulation_speed_degrees, current)])
-        if values is None:
-            return
-        self.simulation_speed = self.simulation_speed_values[self.simulation_speed_degrees.index(values["speed"])]
-        self.change_simulation_speed_button.configure(text=values["speed"])
-
-    def tilt_label(self):
-        if self.max_body_tilt is None or self.max_body_tilt >= BODY_TILT_BOUNDS[1]:
-            return "off"
-        return f"{self.max_body_tilt:.0f}°"
-
-    def clearance_label(self):
-        if self.swing_clearance <= 0.0:
-            return "off"
-        return f"{self.swing_clearance:.2f}"
-
-    def change_integration_method(self, event=None):
-        values = self.ask_fields("Integrator", "Choose the integration method:", [choice("method", "Integration method", self.integration_methods, self.integration_method)])
-        if values is None:
-            return
-        self.integration_method = values["method"]
-        self.change_integration_method_button.configure(text=self.integration_method)
-
-    def _change_optimization_constraints(self, event=None):
-        initial_tilt = BODY_TILT_BOUNDS[1] if self.max_body_tilt is None else self.max_body_tilt
-        values = self.ask_fields(
-            "Optimization constraints",
-            "Set all constraint parameters at once:",
-            [
-                number("mu", "Friction coefficient μ", self.friction_coefficient, FRICTION_COEFFICIENT_BOUNDS[0], FRICTION_COEFFICIENT_BOUNDS[1]),
-                number("max_tilt", "Maximum body tilt (degrees; 90 = off)", initial_tilt, BODY_TILT_BOUNDS[0], BODY_TILT_BOUNDS[1]),
-                number("clearance", "Swing clearance (m; 0 = off)", self.swing_clearance, SWING_CLEARANCE_BOUNDS[0], SWING_CLEARANCE_BOUNDS[1]),
-            ],
-        )
-        if values is None:
-            return
-        self.friction_coefficient = values["mu"]
-        self.max_body_tilt = None if values["max_tilt"] >= BODY_TILT_BOUNDS[1] else values["max_tilt"]
-        self.swing_clearance = values["clearance"]
-        self.change_friction_coefficient_button.configure(text=f"{self.friction_coefficient:.2f}")
-        self.change_max_body_tilt_button.configure(text=self.tilt_label())
-        self.change_swing_clearance_button.configure(text=self.clearance_label())
-
-    def change_friction_coefficient(self, event=None):
-        self._change_optimization_constraints()
-
-    def change_leg_length_mode(self, event=None):
-        values = self.ask_fields("Leg length constraint", "Choose the leg length constraint mode:", [choice("mode", "Leg length mode", self.leg_length_modes, self.leg_length_mode)])
-        if values is None:
-            return
-        self.leg_length_mode = values["mode"]
-        self.change_leg_length_mode_button.configure(text=self.leg_length_mode)
-
-    def change_max_body_tilt(self, event=None):
-        self._change_optimization_constraints()
-
-    def change_swing_clearance(self, event=None):
-        self._change_optimization_constraints()
-
-    def change_objective_weights(self, event=None):
-        values = self.ask_fields(
-            "Objective weights",
-            "Set objective weights (0 disables a term):",
-            [
-                number("control_effort", "Control effort weight", self.objective_control_effort, 0.0, None),
-                number("control_rate", "Control rate smoothness weight", self.objective_control_rate, 0.0, None),
-                number("body_motion", "Body motion smoothness weight", self.objective_body_motion, 0.0, None),
-                number("nominal_height", "Nominal COM height weight", self.objective_nominal_height, 0.0, None),
-                number("foot_clearance", "Swing foot clearance soft weight", self.objective_foot_clearance, 0.0, None),
-                number("upright", "Upright (roll/pitch) weight", self.objective_upright, 0.0, None),
-                number("waypoint", "Soft waypoint weight scale", self.objective_waypoint, 0.0, None),
-            ],
-        )
-        if values is None:
-            return
-        self.objective_control_effort = values["control_effort"]
-        self.objective_control_rate = values["control_rate"]
-        self.objective_body_motion = values["body_motion"]
-        self.objective_nominal_height = values["nominal_height"]
-        self.objective_foot_clearance = values["foot_clearance"]
-        self.objective_upright = values["upright"]
-        self.objective_waypoint = values["waypoint"]
-
-    def _change_physical_parameters(self, event=None):
-        values = self.ask_fields(
-            "Quadruped physical parameters",
-            "Set the mass and gravity at once:",
-            [
-                number("mass", "Mass m (kg)", self.mass, self.mass_bounds[0], self.mass_bounds[1]),
-                number("gravity", "Gravity g (m/s^2)", self.g, self.gravity_bounds[0], self.gravity_bounds[1]),
-            ],
-        )
-        if values is None:
-            return
-        self.mass = values["mass"]
-        self.g = values["gravity"]
-
-    def change_quadruped_mass(self, event=None):
-        self._change_physical_parameters()
-
-    def change_quadruped_gravity(self, event=None):
-        self._change_physical_parameters()
-
-    def _change_inertia_parameters(self, event=None):
-        values = self.ask_fields(
-            "Inertia tensor",
-            "Set all inertia tensor components at once:",
-            [
-                number("Ixx", "Ixx (kg*m^2)", self.I[0][0], 0.0, None),
-                number("Iyy", "Iyy (kg*m^2)", self.I[1][1], 0.0, None),
-                number("Izz", "Izz (kg*m^2)", self.I[2][2], 0.0, None),
-                number("Ixy", "Ixy = Iyx (kg*m^2)", self.I[0][1]),
-                number("Ixz", "Ixz = Izx (kg*m^2)", self.I[0][2]),
-                number("Iyz", "Iyz = Izy (kg*m^2)", self.I[1][2]),
-            ],
-        )
-        if values is None:
-            return
-        self.I = np.array([
-            [values["Ixx"], values["Ixy"], values["Ixz"]],
-            [values["Ixy"], values["Iyy"], values["Iyz"]],
-            [values["Ixz"], values["Iyz"], values["Izz"]],
-        ], dtype=float)
-
-    def change_quadruped_Ixx_inertia(self, event=None):
-        self._change_inertia_parameters()
-
-    def change_quadruped_Iyy_inertia(self, event=None):
-        self._change_inertia_parameters()
-
-    def change_quadruped_Izz_inertia(self, event=None):
-        self._change_inertia_parameters()
-
-    def change_quadruped_Ixy_inertia(self, event=None):
-        self._change_inertia_parameters()
-
-    def change_quadruped_Ixz_inertia(self, event=None):
-        self._change_inertia_parameters()
-
-    def change_quadruped_Iyz_inertia(self, event=None):
-        self._change_inertia_parameters()
-
-    def _change_body_geometry(self, event=None):
-        values = self.ask_fields(
-            "Body dimensions",
-            "Set all body dimensions at once:",
-            [
-                number("length_x", "Body length x (m)", self.body_length_x, self.feet_x_dist, None),
-                number("length_y", "Body length y (m)", self.body_length_y, self.feet_y_dist, None),
-                number("length_z", "Body length z (m)", self.body_length_z, 0.0, None),
-            ],
-        )
-        if values is None:
-            return
-        self.body_length_x = values["length_x"]
-        self.body_length_y = values["length_y"]
-        self.body_length_z = values["length_z"]
-        self.calculate_draw_new_quadruped_model()
-
-    def change_body_length_x(self, event=None):
-        self._change_body_geometry()
-
-    def change_body_length_y(self, event=None):
-        self._change_body_geometry()
-
-    def change_body_length_z(self, event=None):
-        self._change_body_geometry()
-
-    def adjust_quadruped_inertia(self, event=None):
-        if ms.askyesno("Adjust quadruped inertia", "Adjust the inertia tensor I based on the mass and the rectangular body shape?"):
-            self.I = np.zeros((3, 3), dtype=float)
-            self.I[0][0] = self.mass * (self.body_length_y**2 + self.body_length_z**2) / 12
-            self.I[1][1] = self.mass * (self.body_length_x**2 + self.body_length_z**2) / 12
-            self.I[2][2] = self.mass * (self.body_length_x**2 + self.body_length_y**2) / 12
-
-    def _change_feet_geometry(self, event=None):
-        values = self.ask_fields(
-            "Feet and legs geometry",
-            "Set the left fore foot position, feet height and foot distances at once:",
-            [
-                number("lf_x", "Left fore foot x (m)", self.feet_pos[0][0], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
-                number("lf_y", "Left fore foot y (m)", self.feet_pos[0][1], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
-                number("lf_z", "Left fore foot z (m)", self.feet_pos[0][2], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
-                number("feet_height", "Feet height (m)", self.feet_height, self.feet_height_bounds[0], self.feet_height_bounds[1]),
-                number("feet_x_dist", "Left fore to left hind distance (m)", self.feet_x_dist, self.feet_x_dist_bounds[0], self.feet_x_dist_bounds[1]),
-                number("feet_y_dist", "Left fore to right fore distance (m)", self.feet_y_dist, self.feet_y_dist_bounds[0], self.feet_y_dist_bounds[1]),
-            ],
-        )
-        if values is None:
-            return
-        self.feet_pos[0] = [values["lf_x"], values["lf_y"], values["lf_z"]]
-        self.feet_height = values["feet_height"]
-        self.feet_x_dist = values["feet_x_dist"]
-        self.feet_y_dist = values["feet_y_dist"]
-        self.body_length_x = max(self.body_length_x, self.feet_x_dist)
-        self.body_length_y = max(self.body_length_y, self.feet_y_dist)
-        self.calculate_draw_new_quadruped_model()
-
-    def change_left_fore_foot_position(self, event=None):
-        self._change_feet_geometry()
-
-    def change_feet_height(self, event=None):
-        self._change_feet_geometry()
-
-    def change_dist_from_left_hind_foot(self, event=None):
-        self._change_feet_geometry()
-
-    def change_dist_from_right_fore_foot(self, event=None):
-        self._change_feet_geometry()
-
-    def change_feet_legs_bounds(self, event=None):
-        fields = []
-        for foot in range(self.feet_number):
-            for coordinate, axis in enumerate(["x", "y", "z"]):
-                for bound_index, bound_name in enumerate(["lower", "upper"]):
-                    name = f"foot{foot}_{axis}_{bound_name}"
-                    fields.append(number(name, f"Foot {foot + 1} {axis} {bound_name} bound (m)", self.legs_bounds[foot][coordinate][bound_index]))
-
-        def validate_bounds(values):
-            for foot in range(self.feet_number):
-                for axis in ["x", "y", "z"]:
-                    lower = values[f"foot{foot}_{axis}_lower"]
-                    upper = values[f"foot{foot}_{axis}_upper"]
-                    if lower > upper:
-                        return f"Foot {foot + 1} {axis}: lower bound must not exceed upper bound."
-            return None
-
-        values = self.ask_fields("Feet and legs bounds", "Set all 24 bounds at once:", fields, validate_bounds)
-        if values is None:
-            return
-        for foot in range(self.feet_number):
-            for coordinate, axis in enumerate(["x", "y", "z"]):
-                for bound_index, bound_name in enumerate(["lower", "upper"]):
-                    self.legs_bounds[foot][coordinate][bound_index] = values[f"foot{foot}_{axis}_{bound_name}"]
 
     def calculate_draw_new_quadruped_model(self, event=None):
         for foot in range(self.feet_number):
@@ -816,358 +290,324 @@ class QuadrupedRobotApi:
         self.create_workspace_points_links()
         self.apply_workspace_transformation()
 
-    def show_current_quadruped_robot_model(self, event=None):
-        message = (
-            "The current quadruped robot model is:\n\n"
-            f"mass (kg) = {self.mass}\n"
-            f"gravity acceleration (m/s^2) = {self.g}\n"
-            f"center of mass position (m) = {self.center_of_mass}\n"
-            f"inertia tensor (kg*m^2) =\n{self.I}\n"
-            f"left fore foot position (m) = {self.feet_pos[0]}\n"
-            f"left hind foot position (m) = {self.feet_pos[1]}\n"
-            f"right fore foot position (m) = {self.feet_pos[2]}\n"
-            f"right hind foot position (m) = {self.feet_pos[3]}\n"
-            f"feet height (m) = {self.feet_height}\n"
-            f"feet distance along the x-axis (m) = {self.feet_x_dist}\n"
-            f"feet distance along the y-axis (m) = {self.feet_y_dist}\n"
-            f"body length on the x-axis (m) = {self.body_length_x}\n"
-            f"body width on the y-axis (m) = {self.body_length_y}\n"
-            f"body height on the z-axis (m) = {self.body_length_z}\n\n"
-            f"integrator = {self.integration_method}\n"
-            f"leg length constraint = {self.leg_length_mode}\n"
-            f"friction coefficient = {self.friction_coefficient:.2f}\n"
-            f"maximum body tilt = {self.tilt_label()}\n"
-            f"swing clearance = {self.clearance_label()}"
-        )
-        ms.showinfo("Current quadruped robot model", message)
+    def show_current_quadruped_robot_model(self):
+        self.status = f"m={self.mass:.2f} g={self.g:.2f} integrator={self.integration_method} leg={self.leg_length_mode} mu={self.friction_coefficient:.2f} tilt={self.max_body_tilt} clear={self.swing_clearance:.2f} wp={len(self.waypoints)}"
+        self._show_info("Model", self.status)
 
-    def get_default_quadruped_robot_model(self, event=None):
-        if ms.askyesno("Get default quadruped robot model", "Are you sure you want to get the default quadruped robot model?"):
-            self.mass = self.default_mass
-            self.g = self.default_g
-            self.I = np.copy(self.default_I)
-            self.feet_pos = np.copy(self.default_feet_pos)
-            self.feet_height = self.default_feet_height
-            self.feet_x_dist = self.default_feet_x_dist
-            self.feet_y_dist = self.default_feet_y_dist
-            self.body_length_x = self.default_body_length_x
-            self.body_length_y = self.default_body_length_y
-            self.body_length_z = self.default_body_length_z
-            self.calculate_draw_new_quadruped_model()
+    def get_default_quadruped_robot_model(self):
+        self.mass = self.default_mass
+        self.g = self.default_g
+        self.I = np.copy(self.default_I)
+        self.feet_pos = np.copy(self.default_feet_pos)
+        self.feet_height = self.default_feet_height
+        self.feet_x_dist = self.default_feet_x_dist
+        self.feet_y_dist = self.default_feet_y_dist
+        self.body_length_x = self.default_body_length_x
+        self.body_length_y = self.default_body_length_y
+        self.body_length_z = self.default_body_length_z
+        self.calculate_draw_new_quadruped_model()
+        self.status = "Default model restored."
 
-    def _change_simulation_timing(self, event=None):
-        values = self.ask_fields(
-            "Simulation timing",
-            "Set all timing values at once; each period must divide the next one:",
-            [
-                choice("total_time", "Total time (sec)", self.total_time_values, self.total_time),
-                choice("cycles_period", "Cycles period (sec)", self.cycles_period_values, self.cycles_period),
-                choice("gaits_period", "Gaits period (sec)", self.gaits_period_values, self.gaits_period),
-                choice("dt", "Time step dt (sec)", self.dt_values, self.dt),
-            ],
-            self._validate_timing,
-        )
-        if values is None:
-            return
-        self.total_time = values["total_time"]
-        self.cycles_period = values["cycles_period"]
-        self.gaits_period = values["gaits_period"]
-        self.dt = values["dt"]
-        self.change_total_time_button.configure(text=self.total_time)
-        self.change_cycles_period_button.configure(text=self.cycles_period)
-        self.change_gaits_period_button.configure(text=self.gaits_period)
-        self.change_dt_button.configure(text=self.dt)
-        self.calculate_cycles_number()
-        self.calculate_gaits_number()
-        self.current_total_time = self.total_time
-        self.current_cycles_period = self.cycles_period
-        self.current_gaits_period = self.gaits_period
-        self.current_total_time_label.configure(text=f"Total time (sec): {self.current_total_time}")
-        self.current_cycles_period_label.configure(text=f"Cycles period (sec): {self.current_cycles_period}")
-        self.current_gaits_period_label.configure(text=f"Gaits period (sec): {self.current_gaits_period}")
-        self.make_gaits_sequence_grid()
+    # ---------- UI helpers ----------
+    def _show_info(self, title, message):
+        self.overlay = FormOverlay(title, [FieldSpec("info", message, "choice", "ok", ["ok"])], lambda v: setattr(self, "overlay", None), lambda: setattr(self, "overlay", None))
+        # simpler: use status + no modal complexity
+        self.overlay = None
+        self.status = f"{title}: {message}"
 
-    def _validate_timing(self, values):
-        total_time = float(values["total_time"])
-        cycles_period = float(values["cycles_period"])
-        gaits_period = float(values["gaits_period"])
-        dt = float(values["dt"])
-        cycles_ratio = total_time / cycles_period
-        gaits_ratio = cycles_period / gaits_period
-        steps_ratio = gaits_period / dt
-        if not np.isclose(cycles_ratio, round(cycles_ratio)):
-            return "Total time must be an integer multiple of the cycles period."
-        if not np.isclose(gaits_ratio, round(gaits_ratio)):
-            return "Cycles period must be an integer multiple of the gaits period."
-        if not np.isclose(steps_ratio, round(steps_ratio)):
-            return "Gaits period must be an integer multiple of the time step."
-        return None
+    def _open_form(self, title, fields, apply_fn):
+        def submit(values):
+            apply_fn(values)
+            self.overlay = None
+        self.overlay = FormOverlay(title, fields, submit, lambda: setattr(self, "overlay", None))
+        self.overlay.layout(self.screen.get_rect())
 
-    def change_simulation_total_time(self, event=None):
-        self._change_simulation_timing()
+    def _cycle_choice(self, values, key, idx, wrap=None):
+        vals = list(values)
+        i = vals.index(getattr(self, idx)) if getattr(self, idx) in vals else 0
+        i = (i + 1) % len(vals)
+        setattr(self, idx, vals[i])
+        self.status = f"{key} = {vals[i]}"
 
-    def change_simulation_cycles_period(self, event=None):
-        self._change_simulation_timing()
+    def _toggle(self, attr, label=None):
+        setattr(self, attr, not getattr(self, attr))
+        self.status = f"{label or attr} = {getattr(self, attr)}"
 
-    def calculate_cycles_number(self, event=None):
-        self.cycles_number = int(self.total_time / self.cycles_period)
-        self.cycles_number_indicator.configure(text=self.cycles_number)
+    def _bool_label(self, value):
+        return "on" if value else "off"
 
-    def change_simulation_gaits_period(self, event=None):
-        self._change_simulation_timing()
-
-    def calculate_gaits_number(self, event=None):
-        self.gaits_number = int(self.total_time / self.gaits_period)
-        self.gaits_number_indicator.configure(text=self.gaits_number)
-
-    def change_simulation_dt(self, event=None):
-        self._change_simulation_timing()
-
-    def _change_state_parameters(self, state_name):
-        com_position = getattr(self, f"{state_name}_com_position")
-        body_orientation = getattr(self, f"{state_name}_body_orientation")
-        label = "initial" if state_name == "initial" else "final"
+    # ---------- dialogs/forms ----------
+    def edit_simulation(self):
         fields = [
-            number("pos_x", f"Center of mass {label} x (m)", com_position[0], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
-            number("pos_y", f"Center of mass {label} y (m)", com_position[1], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
-            number("pos_z", f"Center of mass {label} z (m)", com_position[2], self.feet_pos_bounds[0], self.feet_pos_bounds[1]),
-            number("orient_z", f"Body {label} z rotation (degrees)", body_orientation[0], -360, 360),
-            number("orient_y", f"Body {label} y rotation (degrees)", body_orientation[1], -360, 360),
-            number("orient_x", f"Body {label} x rotation (degrees)", body_orientation[2], -360, 360),
+            FieldSpec("total_time", "Total time (s)", "choice", self.total_time, self.total_time_values),
+            FieldSpec("cycles_period", "Cycle period (s)", "choice", self.cycles_period, self.cycles_period_values),
+            FieldSpec("gaits_period", "Gait period (s)", "choice", self.gaits_period, self.gaits_period_values),
+            FieldSpec("dt", "dt (s)", "choice", self.dt, self.dt_values),
+            FieldSpec("integration_method", "Integrator", "choice", self.integration_method, self.integration_methods),
+            FieldSpec("simulation_speed", "Simulation speed", "choice", self.simulation_speed, self.simulation_speed_values),
         ]
-        if state_name == "final":
-            fields += [
-                choice("fix_position", "Fix final position", ["yes", "no"], "yes" if self.fix_final_position else "no"),
-                choice("fix_orientation", "Fix final orientation", ["yes", "no"], "yes" if self.fix_final_orientation else "no"),
-                choice("fix_linear_velocity", "Fix final linear velocity (to zero)", ["yes", "no"], "yes" if self.fix_final_linear_velocity else "no"),
-                choice("fix_angular_velocity", "Fix final angular velocity (to zero)", ["yes", "no"], "yes" if self.fix_final_angular_velocity else "no"),
-                choice("fix_feet", "Fix final feet positions", ["yes", "no"], "yes" if self.fix_final_feet else "no"),
-            ]
-        values = self.ask_fields(f"Change {label} state", "Set state/constraints:", fields)
-        if values is None:
-            return
-        setattr(self, f"{state_name}_com_position", np.array([values["pos_x"], values["pos_y"], values["pos_z"]]))
-        setattr(self, f"{state_name}_body_orientation", np.array([values["orient_z"], values["orient_y"], values["orient_x"]]))
-        if state_name == "final":
-            self.fix_final_position = values["fix_position"] == "yes"
-            self.fix_final_orientation = values["fix_orientation"] == "yes"
-            self.fix_final_linear_velocity = values["fix_linear_velocity"] == "yes"
-            self.fix_final_angular_velocity = values["fix_angular_velocity"] == "yes"
-            self.fix_final_feet = values["fix_feet"] == "yes"
-
-    def change_quadruped_initial_position(self, event=None):
-        self._change_state_parameters("initial")
-
-    def change_quadruped_initial_orientation(self, event=None):
-        self._change_state_parameters("initial")
-
-    def visualize_quadruped_initial_state(self, event=None):
-        self.x_transfer_quadruped_com = self.initial_com_position[0] - self.center_of_mass[0]
-        self.y_transfer_quadruped_com = self.initial_com_position[1] - self.center_of_mass[1]
-        self.z_transfer_quadruped_com = self.initial_com_position[2] - self.center_of_mass[2]
-        self.rotate_quadruped_matrix = ZYX_to_R(self.initial_body_orientation[0], self.initial_body_orientation[1], self.initial_body_orientation[2])
-        self.apply_workspace_transformation()
-
-    def change_quadruped_final_position(self, event=None):
-        self._change_state_parameters("final")
-
-    def change_quadruped_final_orientation(self, event=None):
-        self._change_state_parameters("final")
-
-    def visualize_quadruped_final_state(self, event=None):
-        self.x_transfer_quadruped_com = self.final_com_position[0] - self.center_of_mass[0]
-        self.y_transfer_quadruped_com = self.final_com_position[1] - self.center_of_mass[1]
-        self.z_transfer_quadruped_com = self.final_com_position[2] - self.center_of_mass[2]
-        self.rotate_quadruped_matrix = ZYX_to_R(self.final_body_orientation[0], self.final_body_orientation[1], self.final_body_orientation[2])
-        self.apply_workspace_transformation()
-
-    def make_gaits_sequence_grid(self, event=None):
-        if event is None or (event is not None and ms.askyesno("Make new gaits sequence grid", "Are you sure you want to make a new clear gaits sequence grid?")):
-            self.gaits_sequence_background.delete("all")
+        def apply(v):
+            total_time = float(v["total_time"]); cycles_period = float(v["cycles_period"]); gaits_period = float(v["gaits_period"]); dt = float(v["dt"])
+            if not np.isclose(total_time / cycles_period, round(total_time / cycles_period)):
+                self.status = "Total time must be multiple of cycle period."; return
+            if not np.isclose(cycles_period / gaits_period, round(cycles_period / gaits_period)):
+                self.status = "Cycle period must be multiple of gait period."; return
+            if not np.isclose(gaits_period / dt, round(gaits_period / dt)):
+                self.status = "Gait period must be multiple of dt."; return
+            self.total_time, self.cycles_period, self.gaits_period, self.dt = total_time, cycles_period, gaits_period, dt
+            self.integration_method = v["integration_method"]
+            self.simulation_speed = float(v["simulation_speed"])
             self.current_total_time = self.total_time
             self.current_cycles_period = self.cycles_period
             self.current_gaits_period = self.gaits_period
-            self.current_total_time_label.configure(text=f"Total time (sec): {self.current_total_time}")
-            self.current_cycles_period_label.configure(text=f"Cycles period (sec): {self.current_cycles_period}")
-            self.current_gaits_period_label.configure(text=f"Gaits period (sec): {self.current_gaits_period}")
-            self.chosen_cycle_tens = 0
-            self.chosen_cycle_units = 1
-            self.change_chosen_cycle_tens_button.configure(text=self.chosen_cycle_tens)
-            self.change_chosen_cycle_units_button.configure(text=self.chosen_cycle_units)
-            current_gaits_number = int(self.current_total_time / self.current_gaits_period)
-            current_cycles_number = int(self.current_total_time / self.current_cycles_period)
-            width = self.gaits_sequence_background_width / current_gaits_number
-            height = self.gaits_sequence_background_height / self.feet_number
-            self.gaits_sequence = []
-            for foot in range(self.feet_number):
-                cycle_gaits = []
-                for gait in range(current_gaits_number):
-                    button = GaitButton(self.gaits_sequence_background, width, height, foot, gait, gait // int(current_gaits_number / current_cycles_number))
-                    button.set_button_on_grid(foot, gait)
-                    cycle_gaits.append(button)
-                self.gaits_sequence.append(cycle_gaits)
+            self.cycles_number = int(self.total_time / self.cycles_period)
+            self.gaits_number = int(self.total_time / self.gaits_period)
+            self.make_gaits_sequence_grid()
+            self.status = "Simulation settings updated."
+        self._open_form("Simulation settings", fields, apply)
 
-    def _change_chosen_cycle(self, event=None):
-        max_cycle = int(self.current_total_time / self.current_cycles_period)
-        current_cycle = max(1, 10 * self.chosen_cycle_tens + self.chosen_cycle_units)
+    def edit_model(self):
+        fields = [
+            FieldSpec("mass", "Mass (kg)", "number", self.mass, minimum=0.1),
+            FieldSpec("g", "Gravity (m/s^2)", "number", self.g, minimum=0.1),
+            FieldSpec("body_length_x", "Body length x (m)", "number", self.body_length_x, minimum=0.01),
+            FieldSpec("body_length_y", "Body length y (m)", "number", self.body_length_y, minimum=0.01),
+            FieldSpec("body_length_z", "Body length z (m)", "number", self.body_length_z, minimum=0.01),
+            FieldSpec("lf_x", "Left fore foot x", "number", self.feet_pos[0][0]),
+            FieldSpec("lf_y", "Left fore foot y", "number", self.feet_pos[0][1]),
+            FieldSpec("lf_z", "Left fore foot z", "number", self.feet_pos[0][2]),
+            FieldSpec("feet_height", "Feet height (m)", "number", self.feet_height, minimum=0.05),
+            FieldSpec("feet_x_dist", "Feet dist x (m)", "number", self.feet_x_dist, minimum=0.0),
+            FieldSpec("feet_y_dist", "Feet dist y (m)", "number", self.feet_y_dist, minimum=0.0),
+        ]
+        def apply(v):
+            self.mass = float(v["mass"]); self.g = float(v["g"])
+            self.body_length_x = float(v["body_length_x"]); self.body_length_y = float(v["body_length_y"]); self.body_length_z = float(v["body_length_z"])
+            self.feet_pos[0] = [float(v["lf_x"]), float(v["lf_y"]), float(v["lf_z"])]
+            self.feet_height = float(v["feet_height"]); self.feet_x_dist = float(v["feet_x_dist"]); self.feet_y_dist = float(v["feet_y_dist"])
+            self.body_length_x = max(self.body_length_x, self.feet_x_dist)
+            self.body_length_y = max(self.body_length_y, self.feet_y_dist)
+            self.calculate_draw_new_quadruped_model()
+            self.status = "Model updated."
+        self._open_form("Model settings", fields, apply)
 
-        def validate(values):
-            cycle = 10 * int(values["tens"]) + int(values["units"])
-            if not 1 <= cycle <= max_cycle:
-                return f"Choose a cycle from 1 to {max_cycle}."
-            return None
+    def edit_inertia(self):
+        fields = [
+            FieldSpec("ixx", "Ixx", "number", self.I[0,0]), FieldSpec("ixy", "Ixy", "number", self.I[0,1]), FieldSpec("ixz", "Ixz", "number", self.I[0,2]),
+            FieldSpec("iyy", "Iyy", "number", self.I[1,1]), FieldSpec("iyz", "Iyz", "number", self.I[1,2]), FieldSpec("izz", "Izz", "number", self.I[2,2]),
+        ]
+        def apply(v):
+            self.I = np.array([[v["ixx"], v["ixy"], v["ixz"]], [v["ixy"], v["iyy"], v["iyz"]], [v["ixz"], v["iyz"], v["izz"]]], dtype=float)
+            self.inv_I = np.linalg.inv(self.I)
+            self.status = "Inertia updated."
+        self._open_form("Inertia tensor", fields, apply)
 
-        values = self.ask_fields(
-            "Choose cycle",
-            f"Choose a cycle from 1 to {max_cycle} using tens and units:",
-            [
-                choice("tens", "Cycle tens", list(range(10)), current_cycle // 10),
-                choice("units", "Cycle units", list(range(10)), current_cycle % 10),
-            ],
-            validate,
-        )
-        if values is None:
-            return
-        self.chosen_cycle_tens = int(values["tens"])
-        self.chosen_cycle_units = int(values["units"])
-        self.change_chosen_cycle_tens_button.configure(text=self.chosen_cycle_tens)
-        self.change_chosen_cycle_units_button.configure(text=self.chosen_cycle_units)
+    def edit_initial_state(self):
+        fields = [
+            FieldSpec("x", "Initial COM x", "number", self.initial_com_position[0]),
+            FieldSpec("y", "Initial COM y", "number", self.initial_com_position[1]),
+            FieldSpec("z", "Initial COM z", "number", self.initial_com_position[2]),
+            FieldSpec("yaw", "Initial yaw z (deg)", "number", self.initial_body_orientation[0]),
+            FieldSpec("pitch", "Initial pitch y (deg)", "number", self.initial_body_orientation[1]),
+            FieldSpec("roll", "Initial roll x (deg)", "number", self.initial_body_orientation[2]),
+        ]
+        def apply(v):
+            self.initial_com_position = np.array([v["x"], v["y"], v["z"]], dtype=float)
+            self.initial_body_orientation = np.array([v["yaw"], v["pitch"], v["roll"]], dtype=float)
+            self.status = "Initial state updated."
+        self._open_form("Initial state", fields, apply)
 
-    def change_chosen_cycle_tens(self, event=None):
-        self._change_chosen_cycle()
+    def edit_final_state(self):
+        fields = [
+            FieldSpec("x", "Final COM x", "number", self.final_com_position[0]),
+            FieldSpec("y", "Final COM y", "number", self.final_com_position[1]),
+            FieldSpec("z", "Final COM z", "number", self.final_com_position[2]),
+            FieldSpec("yaw", "Final yaw z (deg)", "number", self.final_body_orientation[0]),
+            FieldSpec("pitch", "Final pitch y (deg)", "number", self.final_body_orientation[1]),
+            FieldSpec("roll", "Final roll x (deg)", "number", self.final_body_orientation[2]),
+            FieldSpec("fix_position", "Fix final position", "choice", "yes" if self.fix_final_position else "no", ["yes", "no"]),
+            FieldSpec("fix_orientation", "Fix final orientation", "choice", "yes" if self.fix_final_orientation else "no", ["yes", "no"]),
+            FieldSpec("fix_linear_velocity", "Fix final linear velocity", "choice", "yes" if self.fix_final_linear_velocity else "no", ["yes", "no"]),
+            FieldSpec("fix_angular_velocity", "Fix final angular velocity", "choice", "yes" if self.fix_final_angular_velocity else "no", ["yes", "no"]),
+            FieldSpec("fix_feet", "Fix final feet", "choice", "yes" if self.fix_final_feet else "no", ["yes", "no"]),
+        ]
+        def apply(v):
+            self.final_com_position = np.array([v["x"], v["y"], v["z"]], dtype=float)
+            self.final_body_orientation = np.array([v["yaw"], v["pitch"], v["roll"]], dtype=float)
+            self.fix_final_position = v["fix_position"] == "yes"
+            self.fix_final_orientation = v["fix_orientation"] == "yes"
+            self.fix_final_linear_velocity = v["fix_linear_velocity"] == "yes"
+            self.fix_final_angular_velocity = v["fix_angular_velocity"] == "yes"
+            self.fix_final_feet = v["fix_feet"] == "yes"
+            self.status = "Final state updated."
+        self._open_form("Final state", fields, apply)
 
-    def change_chosen_cycle_units(self, event=None):
-        self._change_chosen_cycle()
+    def edit_constraints_objective(self):
+        tilt = 90.0 if self.max_body_tilt is None else float(self.max_body_tilt)
+        fields = [
+            FieldSpec("friction", "Friction coefficient mu", "number", self.friction_coefficient, minimum=0.0),
+            FieldSpec("max_tilt", "Max body tilt deg (90=off)", "number", tilt, minimum=0.0, maximum=90.0),
+            FieldSpec("swing_clearance", "Swing clearance (m)", "number", self.swing_clearance, minimum=0.0),
+            FieldSpec("leg_length_mode", "Leg length mode", "choice", self.leg_length_mode, self.leg_length_modes),
+            FieldSpec("control_effort", "Objective: control effort", "number", self.objective_control_effort, minimum=0.0),
+            FieldSpec("control_rate", "Objective: control rate", "number", self.objective_control_rate, minimum=0.0),
+            FieldSpec("body_motion", "Objective: body motion smoothness", "number", self.objective_body_motion, minimum=0.0),
+            FieldSpec("nominal_height", "Objective: nominal height", "number", self.objective_nominal_height, minimum=0.0),
+            FieldSpec("foot_clearance", "Objective: foot clearance soft", "number", self.objective_foot_clearance, minimum=0.0),
+            FieldSpec("upright", "Objective: upright", "number", self.objective_upright, minimum=0.0),
+            FieldSpec("waypoint", "Objective: waypoint scale", "number", self.objective_waypoint, minimum=0.0),
+        ]
+        def apply(v):
+            self.friction_coefficient = float(v["friction"])
+            self.max_body_tilt = None if float(v["max_tilt"]) >= 90.0 else float(v["max_tilt"])
+            self.swing_clearance = float(v["swing_clearance"])
+            self.leg_length_mode = v["leg_length_mode"]
+            self.objective_control_effort = float(v["control_effort"])
+            self.objective_control_rate = float(v["control_rate"])
+            self.objective_body_motion = float(v["body_motion"])
+            self.objective_nominal_height = float(v["nominal_height"])
+            self.objective_foot_clearance = float(v["foot_clearance"])
+            self.objective_upright = float(v["upright"])
+            self.objective_waypoint = float(v["waypoint"])
+            self.status = "Constraints/objective updated."
+        self._open_form("Constraints and objective", fields, apply)
 
-    def change_chosen_move_type(self, event=None):
-        values = self.ask_fields("Move type", "Choose the move type:", [choice("move_type", "Move type", self.move_types_list, self.chosen_move_type)])
-        if values is None:
-            return
-        self.chosen_move_type = values["move_type"]
-        self.change_chosen_move_type_button.configure(text=self.chosen_move_type)
+    def edit_view(self):
+        fields = [
+            FieldSpec("x_axis", "X axis range", "choice", self.x_axis_range, self.axis_range_values),
+            FieldSpec("y_axis", "Y axis range", "choice", self.y_axis_range, self.axis_range_values),
+            FieldSpec("z_axis", "Z axis range", "choice", self.z_axis_range, self.axis_range_values),
+            FieldSpec("sensitivity", "Control sensitivity", "choice", self.sensitivity_degrees[self.sensitivity_values.index(self.workspace_sensitivity)], self.sensitivity_degrees),
+        ]
+        def apply(v):
+            self.x_axis_range = int(v["x_axis"]); self.y_axis_range = int(v["y_axis"]); self.z_axis_range = int(v["z_axis"])
+            self.workspace_sensitivity = self.sensitivity_values[self.sensitivity_degrees.index(v["sensitivity"])]
+            self.create_workspace_points_links(); self.apply_workspace_transformation()
+            self.status = "View updated."
+        self._open_form("View settings", fields, apply)
 
-    def apply_move_type_to_cycle(self, event=None):
-        cycles_number = int(self.current_total_time / self.current_cycles_period)
-        gaits_number_per_cycle = int(self.current_total_time / self.current_gaits_period / cycles_number)
-        current_cycle = 10 * self.chosen_cycle_tens + self.chosen_cycle_units - 1
+    # ---------- waypoints ----------
+    def manage_waypoints(self):
+        if not self.waypoints:
+            self.add_waypoint(); return
+        # show list then action
+        names = [f"{i}: t={wp.knot*self.dt:.2f}s {wp.mode}" for i, wp in enumerate(self.waypoints)] + ["add new", "clear all"]
+        fields = [FieldSpec("selection", "Waypoints", "choice", names[0], names)]
+        def apply(v):
+            sel = v["selection"]
+            if sel == "add new":
+                self.add_waypoint()
+            elif sel == "clear all":
+                self.waypoints = []; self.status = "Waypoints cleared."
+            else:
+                idx = int(sel.split(":", 1)[0])
+                self.edit_waypoint(idx)
+        self._open_form("Waypoints", fields, apply)
+
+    def add_waypoint(self):
+        self.edit_waypoint(None)
+
+    def edit_waypoint(self, index):
+        wp = self.waypoints[index] if index is not None else None
+        max_time = self.current_total_time
+        fields = [
+            FieldSpec("time", "Time (s)", "number", 0.0 if wp is None else wp.knot * self.dt, minimum=0.0, maximum=max_time),
+            FieldSpec("mode", "Mode", "choice", "hard" if wp is None else wp.mode, ["hard", "soft"]),
+            FieldSpec("weight", "Soft weight", "number", 100.0 if wp is None else wp.weight, minimum=0.0),
+            FieldSpec("use_position", "Constrain position", "choice", "yes" if (wp and wp.position is not None) or wp is None else "no", ["yes", "no"]),
+            FieldSpec("pos_x", "Pos x", "number", (self.initial_com_position[0] if wp is None or wp.position is None else wp.position[0])),
+            FieldSpec("pos_y", "Pos y", "number", (self.initial_com_position[1] if wp is None or wp.position is None else wp.position[1])),
+            FieldSpec("pos_z", "Pos z", "number", (self.initial_com_position[2] if wp is None or wp.position is None else wp.position[2])),
+            FieldSpec("use_orientation", "Constrain orientation", "choice", "yes" if (wp and wp.orientation is not None) or wp is None else "no", ["yes", "no"]),
+            FieldSpec("yaw", "Yaw z (deg)", "number", 0.0),
+            FieldSpec("pitch", "Pitch y (deg)", "number", 0.0),
+            FieldSpec("roll", "Roll x (deg)", "number", 0.0),
+            FieldSpec("use_linear_velocity", "Constrain linear velocity", "choice", "no" if wp is None or wp.linear_velocity is None else "yes", ["yes", "no"]),
+            FieldSpec("vx", "Vel x", "number", 0.0 if wp is None or wp.linear_velocity is None else wp.linear_velocity[0]),
+            FieldSpec("vy", "Vel y", "number", 0.0 if wp is None or wp.linear_velocity is None else wp.linear_velocity[1]),
+            FieldSpec("vz", "Vel z", "number", 0.0 if wp is None or wp.linear_velocity is None else wp.linear_velocity[2]),
+            FieldSpec("use_angular_velocity", "Constrain angular velocity", "choice", "no" if wp is None or wp.angular_velocity is None else "yes", ["yes", "no"]),
+            FieldSpec("wx", "Omega x", "number", 0.0 if wp is None or wp.angular_velocity is None else wp.angular_velocity[0]),
+            FieldSpec("wy", "Omega y", "number", 0.0 if wp is None or wp.angular_velocity is None else wp.angular_velocity[1]),
+            FieldSpec("wz", "Omega z", "number", 0.0 if wp is None or wp.angular_velocity is None else wp.angular_velocity[2]),
+        ]
+        if index is not None:
+            fields.append(FieldSpec("delete", "Delete this waypoint", "choice", "no", ["no", "yes"]))
+        def apply(v):
+            if index is not None and v.get("delete") == "yes":
+                self.waypoints.pop(index); self.status = "Waypoint deleted."; return
+            knot = int(round(float(v["time"]) / self.dt))
+            knot = max(0, min(int(round(self.current_total_time / self.dt)), knot))
+            new_wp = Waypoint(knot=knot, mode=v["mode"], weight=float(v["weight"]))
+            if v["use_position"] == "yes":
+                new_wp.position = np.array([v["pos_x"], v["pos_y"], v["pos_z"]], dtype=float)
+            if v["use_orientation"] == "yes":
+                new_wp.orientation = R_to_q(ZYX_to_R(v["yaw"], v["pitch"], v["roll"]))
+            if v["use_linear_velocity"] == "yes":
+                new_wp.linear_velocity = np.array([v["vx"], v["vy"], v["vz"]], dtype=float)
+            if v["use_angular_velocity"] == "yes":
+                new_wp.angular_velocity = np.array([v["wx"], v["wy"], v["wz"]], dtype=float)
+            if index is None:
+                self.waypoints.append(new_wp)
+            else:
+                self.waypoints[index] = new_wp
+            self.waypoints.sort(key=lambda w: w.knot)
+            self.status = f"Waypoint saved ({len(self.waypoints)} total)."
+        self._open_form("Waypoint" if index is None else f"Edit waypoint {index}", fields, apply)
+
+    # ---------- gait grid ----------
+    def make_gaits_sequence_grid(self):
+        self.current_total_time = self.total_time
+        self.current_cycles_period = self.cycles_period
+        self.current_gaits_period = self.gaits_period
+        current_gaits_number = max(1, int(round(self.current_total_time / self.current_gaits_period)))
+        self.gaits_number = current_gaits_number
+        self.cycles_number = max(1, int(round(self.current_total_time / self.current_cycles_period)))
+        self.gaits_sequence = [[False for _ in range(current_gaits_number)] for _ in range(self.feet_number)]
+        self.gait_rects = []
+        self.status = "New gait grid created."
+
+    def toggle_gait(self, foot, gait):
+        self.gaits_sequence[foot][gait] = not self.gaits_sequence[foot][gait]
+
+    def set_gait(self, foot, gait, value):
+        self.gaits_sequence[foot][gait] = bool(value)
+
+    def apply_move_type_to_cycle(self):
+        cycles_number = max(1, int(round(self.current_total_time / self.current_cycles_period)))
+        gaits_number_per_cycle = max(1, int(round(self.current_total_time / self.current_gaits_period / cycles_number)))
         move_type_index = self.move_types_list.index(self.chosen_move_type)
+        cycle = max(0, min(cycles_number - 1, int(self.chosen_cycle)))
         for foot in range(self.feet_number):
             contact_gaits = []
             for interval in self.move_types_contact_phases[move_type_index][foot]:
                 contact_gaits += list(range(int(interval[0] * gaits_number_per_cycle), int(interval[1] * gaits_number_per_cycle)))
             for gait in range(gaits_number_per_cycle):
-                button = self.gaits_sequence[foot][current_cycle * gaits_number_per_cycle + gait]
-                if (gait in contact_gaits) != button.gait_button_is_pressed:
-                    button.press_button()
+                idx = cycle * gaits_number_per_cycle + gait
+                if idx < len(self.gaits_sequence[foot]):
+                    self.gaits_sequence[foot][idx] = gait in contact_gaits
+        self.status = f"Applied {self.chosen_move_type} to cycle {cycle + 1}."
 
-    def apply_move_type_to_all_cycles(self, event=None):
-        for cycle in range(int(self.current_total_time / self.current_cycles_period)):
-            self.chosen_cycle_tens = cycle // 10
-            self.chosen_cycle_units = cycle % 10
-            self.change_chosen_cycle_tens_button.configure(text=self.chosen_cycle_tens)
-            self.change_chosen_cycle_units_button.configure(text=self.chosen_cycle_units)
+    def apply_move_type_to_all_cycles(self):
+        cycles_number = max(1, int(round(self.current_total_time / self.current_cycles_period)))
+        for cycle in range(cycles_number):
+            self.chosen_cycle = cycle
             self.apply_move_type_to_cycle()
+        self.status = f"Applied {self.chosen_move_type} to all cycles."
 
+    def clear_gaits(self):
+        for foot in range(self.feet_number):
+            for gait in range(len(self.gaits_sequence[foot])):
+                self.gaits_sequence[foot][gait] = False
+        self.status = "Gait grid cleared."
+
+    # ---------- optimization ----------
     def _world_foot_positions(self, com_position, body_orientation):
         R = ZYX_to_R(body_orientation[0], body_orientation[1], body_orientation[2])
         foot_offsets = self.feet_pos - self.center_of_mass
         return com_position.reshape(3) + (R @ foot_offsets.T).T
 
-    def _knot_from_time(self, time_value):
-        knot = int(round(float(time_value) / self.dt))
-        return max(0, min(self.K - 1 if self.K > 0 else int(round(self.current_total_time / self.dt)), knot))
-
-    def manage_waypoints(self, event=None):
-        while True:
-            summary = f"Waypoints: {len(self.waypoints)}\n"
-            for i, wp in enumerate(self.waypoints):
-                t = wp.knot * self.dt
-                parts = []
-                if wp.position is not None: parts.append("pos")
-                if wp.orientation is not None: parts.append("ori")
-                if wp.linear_velocity is not None: parts.append("v")
-                if wp.angular_velocity is not None: parts.append("w")
-                if wp.feet is not None: parts.append("feet")
-                summary += f"{i+1}. k={wp.knot} t={t:.2f}s {wp.mode} [{','.join(parts) or 'empty'}]\n"
-            values = self.ask_fields(
-                "Waypoints",
-                summary + "\nChoose action:",
-                [choice("action", "Action", ["add", "remove", "clear", "close"], "add")],
-            )
-            if values is None or values["action"] == "close":
-                break
-            if values["action"] == "clear":
-                self.waypoints = []
-            elif values["action"] == "remove" and self.waypoints:
-                options = [str(i + 1) for i in range(len(self.waypoints))]
-                v = self.ask_fields("Remove waypoint", "Select waypoint index:", [choice("index", "Waypoint", options, options[-1])])
-                if v is not None:
-                    self.waypoints.pop(int(v["index"]) - 1)
-            elif values["action"] == "add":
-                self._add_waypoint_dialog()
-        self.manage_waypoints_button.configure(text=str(len(self.waypoints)))
-
-    def _add_waypoint_dialog(self):
-        max_time = self.current_total_time
-        values = self.ask_fields(
-            "Add waypoint",
-            "Define an intermediate/final body pose. Use 'nan' in a field is not supported; select which parts to constrain.",
-            [
-                number("time", "Time (sec)", min(0.5 * max_time, max_time), 0.0, max_time),
-                choice("mode", "Mode", ["hard", "soft"], "hard"),
-                number("weight", "Soft weight (used if soft)", 100.0, 0.0, None),
-                choice("use_position", "Constrain position", ["yes", "no"], "yes"),
-                number("pos_x", "Position x (m)", self.initial_com_position[0]),
-                number("pos_y", "Position y (m)", self.initial_com_position[1]),
-                number("pos_z", "Position z (m)", self.initial_com_position[2]),
-                choice("use_orientation", "Constrain orientation", ["yes", "no"], "yes"),
-                number("yaw", "Yaw z (deg)", 0.0, -360.0, 360.0),
-                number("pitch", "Pitch y (deg)", 0.0, -360.0, 360.0),
-                number("roll", "Roll x (deg)", 0.0, -360.0, 360.0),
-                choice("use_linear_velocity", "Constrain linear velocity", ["yes", "no"], "no"),
-                number("vel_x", "Linear velocity x (m/s)", 0.0),
-                number("vel_y", "Linear velocity y (m/s)", 0.0),
-                number("vel_z", "Linear velocity z (m/s)", 0.0),
-                choice("use_angular_velocity", "Constrain angular velocity", ["yes", "no"], "no"),
-                number("omega_x", "Angular velocity x (rad/s)", 0.0),
-                number("omega_y", "Angular velocity y (rad/s)", 0.0),
-                number("omega_z", "Angular velocity z (rad/s)", 0.0),
-                choice("use_feet", "Constrain feet positions (current model pose)", ["yes", "no"], "no"),
-            ],
-        )
-        if values is None:
-            return
-        knot = int(round(values["time"] / self.dt))
-        knot = max(0, min(int(round(self.current_total_time / self.dt)), knot))
-        waypoint = Waypoint(knot=knot, mode=values["mode"], weight=values["weight"], label=f"t={values['time']:.2f}")
-        if values["use_position"] == "yes":
-            waypoint.position = np.array([values["pos_x"], values["pos_y"], values["pos_z"]], dtype=float)
-        if values["use_orientation"] == "yes":
-            waypoint.orientation = R_to_q(ZYX_to_R(values["yaw"], values["pitch"], values["roll"]))
-        if values["use_linear_velocity"] == "yes":
-            waypoint.linear_velocity = np.array([values["vel_x"], values["vel_y"], values["vel_z"]], dtype=float)
-        if values["use_angular_velocity"] == "yes":
-            waypoint.angular_velocity = np.array([values["omega_x"], values["omega_y"], values["omega_z"]], dtype=float)
-        if values["use_feet"] == "yes":
-            pos = waypoint.position if waypoint.position is not None else self.initial_com_position
-            orient = np.array([values["yaw"], values["pitch"], values["roll"]], dtype=float)
-            waypoint.feet = self._world_foot_positions(pos, orient).ravel()
-        self.waypoints.append(waypoint)
-        self.waypoints.sort(key=lambda item: item.knot)
-
-    def run_optimization_simulation(self, event=None):
-        settings_summary = (
-            f"Are you sure you want to run the optimization procedure?\n\n"
-            f"Integrator: {self.integration_method}\n"
-            f"Leg length: {self.leg_length_mode}\n"
-            f"Friction coefficient: {self.friction_coefficient:.2f}\n"
-            f"Maximum body tilt: {self.tilt_label()}\n"
-            f"Swing clearance: {self.clearance_label()}\n"
-            f"Waypoints: {len(self.waypoints)}\n"
-            f"Objective: effort={self.objective_control_effort:g}, smooth={self.objective_body_motion:g}"
-        )
-        if not ms.askyesno("Run optimization/simulation", settings_summary):
-            return
+    def run_optimization_simulation(self):
         self.inv_I = np.linalg.inv(self.I)
         initial_q_body = R_to_q(ZYX_to_R(self.initial_body_orientation[0], self.initial_body_orientation[1], self.initial_body_orientation[2]))
         final_q_body = R_to_q(ZYX_to_R(self.final_body_orientation[0], self.final_body_orientation[1], self.final_body_orientation[2]))
@@ -1176,16 +616,19 @@ class QuadrupedRobotApi:
         x0 = np.concatenate((self.initial_com_position, np.zeros(3), initial_q_body, np.zeros(3), initial_feet.ravel()))
         x_target = np.concatenate((self.final_com_position, np.zeros(3), final_q_body, np.zeros(3), final_feet.ravel()))
         self.visualize_quadruped_initial_state()
-        self.visualize_quadruped_final_state()
 
         self.K = round(self.current_total_time / self.dt) + 1
         self.feet_phases = np.zeros((self.feet_number, self.K), dtype=bool)
-        current_gaits_number = int(self.current_total_time / self.current_gaits_period)
-        time_steps_per_gait = int(self.current_gaits_period / self.dt)
+        current_gaits_number = int(round(self.current_total_time / self.current_gaits_period))
+        time_steps_per_gait = int(round(self.current_gaits_period / self.dt))
         for foot in range(self.feet_number):
             for gait in range(current_gaits_number):
+                value = self.gaits_sequence[foot][gait] if gait < len(self.gaits_sequence[foot]) else False
                 for k in range(time_steps_per_gait):
-                    self.feet_phases[foot][gait * time_steps_per_gait + k] = self.gaits_sequence[foot][gait].gait_button_is_pressed
+                    idx = gait * time_steps_per_gait + k
+                    if idx < self.K:
+                        self.feet_phases[foot][idx] = value
+        self.feet_phases[:, -1] = self.feet_phases[:, -2] if self.K > 1 else False
 
         settings = ConstraintSettings(
             mu=self.friction_coefficient,
@@ -1218,19 +661,15 @@ class QuadrupedRobotApi:
             objective_settings=objective,
             waypoints=self.waypoints,
         )
+        self.status = "Solving optimization..."
+        self.draw_frame(); pygame.display.flip()
         try:
             xopt, info = problem.solve()
         except Exception as exc:
-            ms.showerror("Optimization error", f"{type(exc).__name__}: {exc}")
+            self.status = f"Optimization error: {type(exc).__name__}: {exc}"
             return
         self.trajectory_states_list = [xopt[k * self.N : (k + 1) * self.N] for k in range(self.K)]
         self.trajectory_control_inputs_list = [xopt[self.K * self.N + k * self.M : self.K * self.N + (k + 1) * self.M] for k in range(self.K - 1)]
-        status = info.get("status", -1)
-        status_msg = info.get("status_msg", "")
-        if status == 0:
-            ms.showinfo("Optimization Info", f"Successful optimization!\n\nstatus={status} {status_msg}")
-        else:
-            ms.showwarning("Optimization Info", f"Optimization finished without full success.\n\nstatus={status} {status_msg}\n\nTry softer waypoints/constraints, more iterations, or different gait/timing.")
         self.quadruped_traj_com_locations = []
         self.quadruped_traj_body_orientations = []
         self.quadruped_traj_feet_positions = []
@@ -1239,21 +678,308 @@ class QuadrupedRobotApi:
             self.quadruped_traj_body_orientations.append(state[self.body_com_dim : self.body_com_dim + 4])
             self.quadruped_traj_feet_positions.append(state[self.body_state_dim : self.N])
         self.trajectory_steps_counter = 0
-        self.show_quadruped_trajectory()
+        status = info.get("status", -1)
+        msg = info.get("status_msg", "")
+        self.status = f"Optimization status={status} {msg}".strip()
+        self.simulation_is_running = True
+        self.last_sim_ms = pygame.time.get_ticks()
 
-    def show_quadruped_trajectory(self, event=None):
+    def visualize_quadruped_initial_state(self):
+        self.simulation_is_running = False
+        self.x_transfer_quadruped_com = self.initial_com_position[0] - self.center_of_mass[0]
+        self.y_transfer_quadruped_com = self.initial_com_position[1] - self.center_of_mass[1]
+        self.z_transfer_quadruped_com = self.initial_com_position[2] - self.center_of_mass[2]
+        self.rotate_quadruped_matrix = ZYX_to_R(self.initial_body_orientation[0], self.initial_body_orientation[1], self.initial_body_orientation[2])
+        self.apply_workspace_transformation()
+        self.status = "Showing initial state."
+
+    def visualize_quadruped_final_state(self):
+        self.simulation_is_running = False
+        self.x_transfer_quadruped_com = self.final_com_position[0] - self.center_of_mass[0]
+        self.y_transfer_quadruped_com = self.final_com_position[1] - self.center_of_mass[1]
+        self.z_transfer_quadruped_com = self.final_com_position[2] - self.center_of_mass[2]
+        self.rotate_quadruped_matrix = ZYX_to_R(self.final_body_orientation[0], self.final_body_orientation[1], self.final_body_orientation[2])
+        self.apply_workspace_transformation()
+        self.status = "Showing final state."
+
+    # ---------- rendering / main loop ----------
+    def layout(self):
+        w, h = self.screen.get_size()
+        panel_w = max(420, min(560, int(w * 0.36)))
+        self.viewport = pygame.Rect(16, 56, max(320, w - panel_w - 48), max(260, h - 240))
+        self.panel = pygame.Rect(self.viewport.right + 16, 56, panel_w, max(260, h - 240))
+        self.gait_area = pygame.Rect(16, self.viewport.bottom + 16, w - 32, h - self.viewport.bottom - 32)
+        self._build_buttons()
+
+    def _build_buttons(self):
+        x = self.panel.x + 10
+        y = self.panel.y + 10 - self.scroll_panel
+        w = (self.panel.w - 30) // 2
+        h = 30
+        defs = [
+            ("Simulation", self.edit_simulation), ("View", self.edit_view),
+            ("Model", self.edit_model), ("Inertia", self.edit_inertia),
+            ("Initial state", self.edit_initial_state), ("Final state", self.edit_final_state),
+            ("Constraints/Objective", self.edit_constraints_objective), ("Waypoints", self.manage_waypoints),
+            ("Show initial", self.visualize_quadruped_initial_state), ("Show final", self.visualize_quadruped_final_state),
+            ("Run optimization", self.run_optimization_simulation), ("Reset view", self.reset_workspace),
+            ("Default model", self.get_default_quadruped_robot_model), ("Model info", self.show_current_quadruped_robot_model),
+            ("Toggle terrain", lambda: self._toggle("axis_terrain_enable", "terrain")),
+            ("Toggle robot", lambda: self._toggle("quadruped_robot_enable", "robot")),
+            ("Toggle points", lambda: self._toggle("quadruped_points_enable", "points")),
+            (f"Move: {self.chosen_move_type}", self.cycle_move_type),
+            ("Apply to cycle", self.apply_move_type_to_cycle), ("Apply to all", self.apply_move_type_to_all_cycles),
+            ("Prev cycle", lambda: self._change_cycle(-1)), ("Next cycle", lambda: self._change_cycle(1)),
+            ("Clear gaits", self.clear_gaits), ("New gait grid", self.make_gaits_sequence_grid),
+        ]
+        self.buttons = []
+        for i, (text, action) in enumerate(defs):
+            col = i % 2
+            row = i // 2
+            rect = pygame.Rect(x + col * (w + 10), y + row * (h + 8), w, h)
+            self.buttons.append(Button(rect, text, action))
+        self.panel_content_h = ((len(defs) + 1) // 2) * (h + 8) + 20
+
+    def cycle_move_type(self):
+        i = self.move_types_list.index(self.chosen_move_type)
+        self.chosen_move_type = self.move_types_list[(i + 1) % len(self.move_types_list)]
+        self.status = f"Move type: {self.chosen_move_type}"
+        self._build_buttons()
+
+    def _change_cycle(self, delta):
+        cycles_number = max(1, int(round(self.current_total_time / self.current_cycles_period)))
+        self.chosen_cycle = (self.chosen_cycle + delta) % cycles_number
+        self.status = f"Selected cycle: {self.chosen_cycle + 1}/{cycles_number}"
+
+    def draw_frame(self):
+        self.screen.fill((18, 20, 26))
+        draw_text(self.screen, f"Quadruped robot API {self.instance + 1}", (16, 14), (255, 220, 120), FONT_BIG)
+        draw_text(self.screen, self.status, (16, self.screen.get_height() - 24), (180, 220, 180), FONT_SMALL)
+        self._draw_viewport()
+        self._draw_panel()
+        self._draw_gait_grid()
+        if self.overlay:
+            self.overlay.draw(self.screen)
+
+    def _draw_viewport(self):
+        pygame.draw.rect(self.screen, (34, 36, 42), self.viewport, border_radius=8)
+        pygame.draw.rect(self.screen, (90, 95, 110), self.viewport, 1, border_radius=8)
+        if not hasattr(self, "canvas_points"):
+            return
+        # terrain
+        if self.axis_terrain_enable:
+            terrain = [4, 5, 6, 7]
+            pts = [(self.canvas_points[i][0], self.canvas_points[i][1]) for i in terrain]
+            pygame.draw.polygon(self.screen, (80, 80, 85), pts)
+            # axes
+            origin = self.canvas_points[0]
+            for idx, color, label in [(1, (220, 80, 80), "x"), (2, (80, 220, 120), "y"), (3, (90, 150, 255), "z")]:
+                p = self.canvas_points[idx]
+                pygame.draw.line(self.screen, color, (origin[0], origin[1]), (p[0], p[1]), 2)
+                draw_text(self.screen, label, (p[0] + 4, p[1] - 8), color, FONT_SMALL)
+        # robot links
+        if self.quadruped_robot_enable:
+            for point in range(len(self.points_links)):
+                if self.points_links[point] is None:
+                    continue
+                for link in self.points_links[point]:
+                    if link < self.axis_terrain_points_num:
+                        continue
+                    p1 = self.canvas_points[point]
+                    p2 = self.canvas_points[link]
+                    color = (220, 90, 90) if link < self.axis_terrain_points_num + 2 * self.feet_number else (90, 150, 255)
+                    if point == self.axis_terrain_points_num + 3 * self.feet_number and link == self.axis_terrain_points_num + 3 * self.feet_number + 2:
+                        color = (220, 100, 220)
+                    pygame.draw.line(self.screen, color, (p1[0], p1[1]), (p2[0], p2[1]), 4)
+            if self.quadruped_points_enable:
+                for i in range(self.axis_terrain_points_num, len(self.canvas_points)):
+                    p = self.canvas_points[i]
+                    color = (40, 220, 120) if i == len(self.canvas_points) - 1 else (240, 240, 240)
+                    pygame.draw.circle(self.screen, color, (int(p[0]), int(p[1])), 4)
+        # hint
+        draw_text(self.screen, "LMB rotate, RMB pan, wheel zoom, R reset", (self.viewport.x + 8, self.viewport.y + 8), (180, 180, 180), FONT_SMALL)
+
+    def _draw_panel(self):
+        pygame.draw.rect(self.screen, (30, 33, 40), self.panel, border_radius=8)
+        pygame.draw.rect(self.screen, (90, 95, 110), self.panel, 1, border_radius=8)
+        draw_text(self.screen, "Controls", (self.panel.x + 10, self.panel.y + 8), (255, 220, 120), FONT_BIG)
+        info_y = self.panel.y + 42
+        # draw buttons with clipping
+        old_clip = self.screen.get_clip()
+        self.screen.set_clip(self.panel.inflate(-8, -70))
+        for b in self.buttons:
+            # offset by header
+            b.rect.y += 36
+            b.draw(self.screen)
+            b.rect.y -= 36
+        self.screen.set_clip(old_clip)
+        # status box
+        lines = [
+            f"dt={self.dt} T={self.total_time}s cycle={self.cycles_period}s gait={self.gaits_period}s",
+            f"integrator={self.integration_method} speed={self.simulation_speed} leg={self.leg_length_mode}",
+            f"mu={self.friction_coefficient:.2f} tilt={self.max_body_tilt if self.max_body_tilt is not None else 'off'} clear={self.swing_clearance:.2f} waypoints={len(self.waypoints)}",
+            f"cycle sel={self.chosen_cycle+1}/{max(1,int(round(self.current_total_time/self.current_cycles_period)))} move={self.chosen_move_type}",
+        ]
+        y = self.panel.bottom - 86
+        for line in lines:
+            draw_text(self.screen, line, (self.panel.x + 10, y), (200, 210, 220), FONT_SMALL)
+            y += 18
+
+    def _draw_gait_grid(self):
+        pygame.draw.rect(self.screen, (28, 31, 38), self.gait_area, border_radius=8)
+        pygame.draw.rect(self.screen, (90, 95, 110), self.gait_area, 1, border_radius=8)
+        draw_text(self.screen, "Gait schedule (click cells to toggle contact). Colors: LF blue, LH green, RF orange, RH purple.", (self.gait_area.x + 10, self.gait_area.y + 8), (230, 230, 230), FONT_SMALL)
+        grid = pygame.Rect(self.gait_area.x + 90, self.gait_area.y + 34, self.gait_area.w - 110, self.gait_area.h - 44)
+        rows = self.feet_number
+        cols = max(1, len(self.gaits_sequence[0]) if self.gaits_sequence else 1)
+        cell_w = grid.w / cols
+        cell_h = grid.h / rows
+        labels = ["LF", "LH", "RF", "RH"]
+        colors = [(70, 130, 255), (80, 200, 120), (255, 170, 70), (190, 120, 255)]
+        self.gait_rects = []
+        for r in range(rows):
+            draw_text(self.screen, labels[r], (self.gait_area.x + 24, grid.y + r * cell_h + cell_h / 2 - 8), colors[r], FONT_SMALL)
+            for c in range(cols):
+                rect = pygame.Rect(grid.x + c * cell_w, grid.y + r * cell_h, cell_w - 2, cell_h - 2)
+                active = self.gaits_sequence[r][c]
+                color = colors[r] if active else (50, 54, 64)
+                pygame.draw.rect(self.screen, color, rect, border_radius=3)
+                self.gait_rects.append((rect, r, c))
+        # cycle separators
+        cycles_number = max(1, int(round(self.current_total_time / self.current_cycles_period)))
+        gaits_per_cycle = max(1, cols // cycles_number)
+        for i in range(1, cycles_number):
+            x = grid.x + i * gaits_per_cycle * cell_w
+            pygame.draw.line(self.screen, (240, 240, 240), (x, grid.y), (x, grid.bottom), 1)
+
+    def handle_event(self, event):
+        if event.type == pygame.QUIT:
+            self.running = False
+            return
+        if event.type == pygame.VIDEORESIZE:
+            self.screen = pygame.display.set_mode((event.w, event.h), pygame.RESIZABLE)
+            self.layout()
+            if self.overlay:
+                self.overlay.layout(self.screen.get_rect())
+            self.apply_workspace_transformation()
+            return
+        if self.overlay:
+            self.overlay.handle(event)
+            return
+
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE:
+                self.running = False
+            elif event.key == pygame.K_r:
+                self.reset_workspace()
+            elif event.key == pygame.K_SPACE:
+                self.run_optimization_simulation()
+            elif event.key == pygame.K_i:
+                self.visualize_quadruped_initial_state()
+            elif event.key == pygame.K_f:
+                self.visualize_quadruped_final_state()
+            return
+
+        if event.type == pygame.MOUSEWHEEL:
+            if self.panel.collidepoint(pygame.mouse.get_pos()):
+                self.scroll_panel = max(0, min(max(0, self.panel_content_h - self.panel.h + 100), self.scroll_panel - event.y * 30))
+                self._build_buttons()
+            elif self.viewport.collidepoint(pygame.mouse.get_pos()):
+                if event.y > 0 and self.scale_parameter <= 15.0:
+                    self.scale_parameter += self.workspace_sensitivity / 5.0
+                elif event.y < 0 and self.scale_parameter >= 0.2:
+                    self.scale_parameter -= self.workspace_sensitivity / 5.0
+                self.apply_workspace_transformation()
+            return
+
+        if event.type == pygame.MOUSEBUTTONDOWN:
+            if event.button == 1:
+                # buttons
+                for b in self.buttons:
+                    # compare with shifted draw rect
+                    rect = b.rect.move(0, 36)
+                    if rect.collidepoint(event.pos) and self.panel.inflate(-8, -8).collidepoint(event.pos):
+                        b.action()
+                        self._build_buttons()
+                        return
+                # gait grid
+                for rect, r, c in self.gait_rects:
+                    if rect.collidepoint(event.pos):
+                        self.toggle_gait(r, c)
+                        return
+                if self.viewport.collidepoint(event.pos):
+                    self.dragging_rotate = True
+                    self.last_mouse = event.pos
+            elif event.button == 3 and self.viewport.collidepoint(event.pos):
+                self.dragging_pan = True
+                self.last_mouse = event.pos
+            elif event.button == 4 and self.viewport.collidepoint(event.pos):
+                self.scale_parameter = min(15.0, self.scale_parameter + self.workspace_sensitivity / 5.0)
+                self.apply_workspace_transformation()
+            elif event.button == 5 and self.viewport.collidepoint(event.pos):
+                self.scale_parameter = max(0.2, self.scale_parameter - self.workspace_sensitivity / 5.0)
+                self.apply_workspace_transformation()
+            return
+
+        if event.type == pygame.MOUSEBUTTONUP:
+            if event.button == 1:
+                self.dragging_rotate = False
+            if event.button == 3:
+                self.dragging_pan = False
+            return
+
+        if event.type == pygame.MOUSEMOTION:
+            if self.dragging_rotate:
+                dx = event.pos[0] - self.last_mouse[0]
+                dy = event.pos[1] - self.last_mouse[1]
+                self.rot_z_workspace += self.workspace_sensitivity / 2 * dx
+                self.rot_y_workspace += self.workspace_sensitivity / 2 * dy
+                self.last_mouse = event.pos
+                self.apply_workspace_transformation()
+            elif self.dragging_pan:
+                dx = event.pos[0] - self.last_mouse[0]
+                dy = event.pos[1] - self.last_mouse[1]
+                self.y_cor_workspace_center += 2 * self.workspace_sensitivity * dx
+                self.z_cor_workspace_center += 2 * self.workspace_sensitivity * dy
+                self.last_mouse = event.pos
+                self.apply_workspace_transformation()
+
+    def update_simulation(self):
+        if not self.simulation_is_running or self.K <= 0:
+            return
+        now = pygame.time.get_ticks()
+        interval = max(10, int(1000 * self.dt / max(self.simulation_speed, 1e-6)))
+        if now - self.last_sim_ms < interval:
+            return
+        self.last_sim_ms = now
         if self.trajectory_steps_counter < self.K:
-            self.simulation_is_running = True
+            state = self.trajectory_states_list[self.trajectory_steps_counter]
+            self.quadruped_traj_com_locations[self.trajectory_steps_counter] = state[: self.body_position_dim]
+            self.quadruped_traj_body_orientations[self.trajectory_steps_counter] = state[self.body_com_dim : self.body_com_dim + 4]
             self.x_transfer_quadruped_com = self.quadruped_traj_com_locations[self.trajectory_steps_counter][0] - self.center_of_mass[0]
             self.y_transfer_quadruped_com = self.quadruped_traj_com_locations[self.trajectory_steps_counter][1] - self.center_of_mass[1]
             self.z_transfer_quadruped_com = self.quadruped_traj_com_locations[self.trajectory_steps_counter][2] - self.center_of_mass[2]
             self.rotate_quadruped_matrix = q_to_R(self.quadruped_traj_body_orientations[self.trajectory_steps_counter])
             self.apply_workspace_transformation()
             self.trajectory_steps_counter += 1
-            self.workspace.after(int(1000 * self.dt / self.simulation_speed), self.show_quadruped_trajectory)
         else:
-            self.trajectory_steps_counter = 0
             self.simulation_is_running = False
+            self.trajectory_steps_counter = 0
+            self.status = "Simulation finished."
 
-
-quadruped_robot_api = QuadrupedRobotApi
+    def run(self):
+        pygame.init()
+        ensure_fonts()
+        self.screen = pygame.display.set_mode((1400, 900), pygame.RESIZABLE)
+        pygame.display.set_caption(f"Quadruped Robot API {self.instance + 1}")
+        self.clock = pygame.time.Clock()
+        self.layout()
+        self.apply_workspace_transformation()
+        while self.running:
+            for event in pygame.event.get():
+                self.handle_event(event)
+            self.update_simulation()
+            self.draw_frame()
+            pygame.display.flip()
+            self.clock.tick(60)
+        pygame.quit()
